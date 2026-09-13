@@ -2,7 +2,7 @@ ECHORAD project, Dosimeter based on RadSense module
 
 Project uses ProMicro from aliexpress, somewhat compatible with nice!nano v2
 
-
+[EasyEDA project](https://oshwlab.com/aslan150495/echorad)
 
 
 Be sure to install option 1 from the library

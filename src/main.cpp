@@ -6,6 +6,8 @@
 #include <Display.h>
 #include <CG_RadSens.h>
 #include <EchoController.h>
+#include <Adafruit_LittleFS.h>
+#include <InternalFileSystem.h>
 
 static constexpr uint8_t GEIGER_COUNTER_PIN = PIN_106; // Pin P1.00 for reacting to pulses from the Geiger counter
 static constexpr uint8_t BUZZER_PIN = PIN_002;         // P0.02 on common nice!nano v2 mappings
