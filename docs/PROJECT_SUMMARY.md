@@ -30,7 +30,9 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
 - `src/main.cpp` — wiring, ISRs, button debounce/long-press, WFE sleep loop.
 - `lib/EchoController` — business logic (`Controller` class):
   - polls RadSens every 2 s: `getRadIntensyDynamic()` (<123 s) / `getRadIntensyStatic()` (500 s),
-    ×0.00877 → µSv/h (constant `SV_TO_R_RATIO` is named backwards; it's the R→Sv factor).
+    ×0.00877 → µSv/h (constant `R_TO_SV_RATIO`; renamed 2026-12-14 from the misleadingly
+    named `SV_TO_R_RATIO` — value verified correct: RadSens outputs µR/h, 1 R ≈ 8.77 mSv
+    gamma; Display divides by it back to µR/h for the мкР/ч view).
   - battery: SAADC on VDDHDIV5 (nRF52 errata-212 workaround), sample every 10 s,
     100-sample rolling average, charging via `USBREGSTATUS` VBUSDETECT,
     voltage→% interpolation table (4.15 V=100 % … 3.50 V=5 %).
@@ -87,9 +89,12 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
 
 - Button ISRs call `controller.on*ButtonPressed()` which mutates non-volatile state and
   calls `millis()` — ISR-safety smell, works in practice with WFE sleep.
-- `impulseReceived` declared `volatile uint32_t` but assigned `false`; `loops`/`frame`
-  counters unused; `Controller::init()` is a no-op; RadSens `init()` never called
-  explicitly (constructor handles I²C).
+- `impulseReceived` declared `volatile uint32_t` but assigned `false`; `Controller::init()`
+  is a no-op; RadSens `init()` never called explicitly (constructor handles I²C).
+- Unused code (audited 2026-12-14): `RED_LED` (main.cpp), `loops`/`frame` counters
+  (write-only), `BatteryChargingCallback` typedef, `Display::clear/print/printNumber`
+  (never called), `Display::isUsbConnected` (declared, never defined or called),
+  `image_bluetooth_connected_bits` / `image_bluetooth_not_connected_bits` (never drawn).
 - Upload: board json uses nrfutil protocol + 1200 bps touch; ICantMakeThings notes
   "press upload twice"; their custom UF2 bootloader: ICantMakeThingsBootloader.UF2.
 - `docs/`: nRF52840 PS v1.11 PDF, pinout.png. `kikad/`: KiCad schematic/PCB with custom

@@ -12,7 +12,8 @@
 
 namespace EchoDisplay
 {
-    static constexpr float SV_TO_R_RATIO = 0.00877f; // Sievert to Roentgen ratio
+    // Roentgen->Sievert factor: uSv/h = uR/h * value (1 R ~= 8.77 mSv for gamma).
+    static constexpr float R_TO_SV_RATIO = 0.00877f;
 
     class Display
     {

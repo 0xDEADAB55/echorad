@@ -10,7 +10,9 @@ namespace EchoController
     typedef void (*BuzzerCallback)(uint32_t freq, uint32_t durationMs);
     typedef bool (*BatteryChargingCallback)(void);
 
-    static constexpr float SV_TO_R_RATIO = 0.00877f; // Sievert to Roentgen ratio
+    // Roentgen->Sievert factor: uSv/h = uR/h * value (1 R ~= 8.77 mSv for gamma).
+    // RadSens reports intensity in uR/h (sensitivity register is Imp/uR).
+    static constexpr float R_TO_SV_RATIO = 0.00877f;
 
     struct BatteryPoint
     {

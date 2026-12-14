@@ -132,8 +132,8 @@ namespace EchoDisplay
         }
         else
         {
-            const float dynLevelR = controller->getDynamicRadiationLevel() / SV_TO_R_RATIO;
-            const float statLevelR = controller->getStaticRadiationLevel() / SV_TO_R_RATIO;
+            const float dynLevelR = controller->getDynamicRadiationLevel() / R_TO_SV_RATIO;
+            const float statLevelR = controller->getStaticRadiationLevel() / R_TO_SV_RATIO;
             char dynRadiationStr[16];
             formatFloat(dynRadiationStr, sizeof(dynRadiationStr), dynLevelR, 7, 1);
 

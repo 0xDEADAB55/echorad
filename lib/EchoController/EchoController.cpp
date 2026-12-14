@@ -13,8 +13,8 @@ namespace EchoController
         uint32_t now = millis();
         if ((now - lastDisplayUpdate) > DISPLAY_UPDATE_PERIOD_MS)
         {
-            dynamicRadiationLevel = radSens->getRadIntensyDynamic() * SV_TO_R_RATIO;
-            staticRadiationLevel = radSens->getRadIntensyStatic() * SV_TO_R_RATIO;
+            dynamicRadiationLevel = radSens->getRadIntensyDynamic() * R_TO_SV_RATIO;
+            staticRadiationLevel = radSens->getRadIntensyStatic() * R_TO_SV_RATIO;
             lastDisplayUpdate = now;
             updateUI();
         }
