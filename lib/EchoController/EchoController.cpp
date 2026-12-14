@@ -31,6 +31,12 @@ namespace EchoController
         constexpr float WAKE_PRESETS[] = {0.0f, 0.3f, 1.0f, 3.0f, 10.0f, 100.0f};
         constexpr uint8_t WAKE_PRESET_COUNT = sizeof(WAKE_PRESETS) / sizeof(WAKE_PRESETS[0]);
 
+        // Alarm dose presets (µSv); 0 = no alarm. 0.44 µSv/h ≈ 50 µR/h —
+        // slightly above normal background: the lowest alarm level; the rest
+        // escalate to 1 mSv (rendered as мЗв).
+        constexpr float ALARM_PRESETS[] = {0.0f, 0.44f, 1.0f, 10.0f, 100.0f, 1000.0f};
+        constexpr uint8_t ALARM_PRESET_COUNT = sizeof(ALARM_PRESETS) / sizeof(ALARM_PRESETS[0]);
+
         // Geiger pulse sound feedback (onGeigerPulseReceived).
         constexpr uint32_t BEEP_FREQ_HZ = 3000;   // Beep tone frequency
         constexpr uint32_t BEEP_DURATION_MS = 50; // Beep duration
@@ -109,6 +115,16 @@ namespace EchoController
             {
                 screen = (screen == Screen::Main) ? Screen::Accumulated : Screen::Main;
             }
+            else if (id == ButtonId::Up)
+            {
+                // Restored legacy function: cycle sound mode.
+                soundMode = nextSoundMode(soundMode);
+            }
+            else if (id == ButtonId::Down)
+            {
+                // Restored legacy function: toggle light.
+                isLightOn = !isLightOn;
+            }
             break;
 
         case UiState::Menu:
@@ -158,7 +174,7 @@ namespace EchoController
             cycleWakePreset();
             break;
         case MenuItemKind::Alarm:
-            cycleAlarmIntensity();
+            cycleAlarmPreset();
             break;
         case MenuItemKind::Return:
             // Spec: "Возврат" goes to the default screen.
@@ -195,9 +211,10 @@ namespace EchoController
         applyWakeUpPolicy();
     }
 
-    void Controller::cycleAlarmIntensity()
+    void Controller::cycleAlarmPreset()
     {
-        alarmIntensity = (alarmIntensity % 3) + 1; // 1 -> 2 -> 3 -> 1
+        alarmPresetIndex = (alarmPresetIndex + 1) % ALARM_PRESET_COUNT;
+        // TODO: trigger the alarm (sound/blink) once the dose reaches this threshold.
     }
 
     // --- UI state accessors ---
@@ -261,9 +278,9 @@ namespace EchoController
         return WAKE_PRESETS[wakePresetIndex];
     }
 
-    uint8_t Controller::getAlarmIntensity() const
+    float Controller::getAlarmThresholdSv() const
     {
-        return alarmIntensity;
+        return ALARM_PRESETS[alarmPresetIndex];
     }
 
     void Controller::setBeaconMode(bool enabled)

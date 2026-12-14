@@ -39,8 +39,8 @@ namespace EchoController
     };
 
     // Logical button ids (physical buttons were repurposed in the UI redesign):
-    //   K1 (was "sound")  -> Up
-    //   K2 (was "light")  -> Down
+    //   K1 (was "sound")  -> Up    (menu up; on screens: cycle sound mode)
+    //   K2 (was "light")  -> Down  (menu down; on screens: toggle light)
     //   K3 (was "units")  -> Select (menu / cycle value / confirm)
     //   K4 (was "mode")   -> Switch (screen switch; long press = display on/off)
     enum class ButtonId : uint8_t
@@ -72,7 +72,7 @@ namespace EchoController
         ResetDose,  // Action: reset accumulated dose
         Beacon,     // Toggle Bluetooth beacon (mock)
         Wake,       // Cycle wake-up dose presets (mock)
-        Alarm,      // Cycle alarm intensity 1..3 (mock)
+        Alarm,      // Cycle alarm dose presets (mock)
         Return,     // Action: return to default screen
         Sound,      // Submenu: cycle sound mode
         Light,      // Submenu: toggle light
@@ -112,7 +112,7 @@ namespace EchoController
         // --- Mocked settings (values stored; hardware behaviour TODO) ---
         bool getBeaconEnabled() const;
         float getWakeThresholdSv() const; // 0 = "нет" (no wake-up)
-        uint8_t getAlarmIntensity() const; // 1..3
+        float getAlarmThresholdSv() const; // 0 = "нет" (no alarm)
 
         // --- Accumulated dose (mock seams; implement bodies later) ---
         float getAccumulatedDoseSv() const;
@@ -192,7 +192,7 @@ namespace EchoController
         // Mocked settings
         bool beaconEnabled = false;
         uint8_t wakePresetIndex = 0; // Index into WAKE_PRESETS (0 = off)
-        uint8_t alarmIntensity = 1;  // 1..3
+        uint8_t alarmPresetIndex = 0; // Index into ALARM_PRESETS (0 = off)
 
         // Accumulated dose (mock)
         float accumulatedDoseSv = 0;
@@ -202,7 +202,7 @@ namespace EchoController
         void activateTopMenuItem();
         void activateSubmenuItem();
         void cycleWakePreset();
-        void cycleAlarmIntensity();
+        void cycleAlarmPreset();
 
         void addBatterySample(float sample);
         static float readBatteryVoltage();

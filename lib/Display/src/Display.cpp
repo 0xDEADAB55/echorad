@@ -10,14 +10,14 @@ namespace EchoDisplay
 {
     void Display::init()
     {
-        display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+        display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDRESS);
         display.setFont(&TimesNRCyr6pt8b);
         display.clearDisplay();
         display.setTextSize(1);
         display.setTextColor(SSD1306_WHITE);
         drawSplash();
         display.display();
-        delay(3000); // Show splash screen for 2 seconds
+        delay(SPLASH_SHOW_MS); // Show the splash screen
     }
 
     void Display::clear()
@@ -91,7 +91,7 @@ namespace EchoDisplay
         drawBatteryLevel();
         drawUptime();
 
-        display.setCursor(0, 22);
+        display.setCursor(ACCUM_X, ACCUM_TITLE_Y);
         display.setFont(MAIN_FONT);
         display.println("НАКОПЛЕНО");
 
@@ -99,18 +99,18 @@ namespace EchoDisplay
         const bool usingSv = controller->getIsUsingMicroSieverts();
         const float doseSv = controller->getAccumulatedDoseSv();
         const float dose = usingSv ? doseSv : doseSv / R_TO_SV_RATIO;
-        char doseStr[16];
-        formatFloat(doseStr, sizeof(doseStr), dose, 7, 3);
-        display.setCursor(0, 40);
+        char doseStr[STR_BUF];
+        formatFloat(doseStr, sizeof(doseStr), dose, ACCUM_WIDTH, ACCUM_DECIMALS);
+        display.setCursor(ACCUM_X, ACCUM_VALUE_Y);
         display.setFont(LARGE_FONT);
         display.print(doseStr);
         display.setFont(MAIN_FONT);
         display.print(usingSv ? " мкЗв" : " мкР");
 
         // Time since the last reset.
-        char sinceStr[16];
+        char sinceStr[STR_BUF];
         formatUptime(sinceStr, sizeof(sinceStr), controller->getAccumulatedSinceSeconds());
-        display.setCursor(0, 52);
+        display.setCursor(ACCUM_X, ACCUM_SINCE_Y);
         display.setFont(MAIN_FONT);
         display.print("с сброса: ");
         display.setFont(DIGIT_FONT);
@@ -136,38 +136,55 @@ namespace EchoDisplay
         {
             const int y = MENU_TOP + (i - menuScrollTop) * MENU_ROW_HEIGHT;
 
-            display.setCursor(0, y);
+            display.setCursor(MENU_CURSOR_X, y);
             display.setFont(MAIN_FONT);
             display.print(i == cursor ? ">" : " ");
-            display.setCursor(8, y);
+            display.setCursor(MENU_LABEL_X, y);
 
-            if (controller->getMenuKind(i) == EchoController::MenuItemKind::Wake)
+            const auto kind = controller->getMenuKind(i);
+            if (kind == EchoController::MenuItemKind::Wake ||
+                kind == EchoController::MenuItemKind::Alarm)
             {
-                // Wake threshold: same print technique as the radiation lines —
-                // title + value in digit font + unit in main font. The threshold
-                // is stored in µSv, so the unit is always мкЗв (never converted).
+                // Wake/alarm dose: same print technique as the radiation lines —
+                // title + value in digit font + explicit unit in main font.
+                // Stored in µSv; values ≥ 1 mSv print as мЗв (only the alarm
+                // set reaches that far).
                 display.print(controller->getMenuTitle(i));
-                const float sv = controller->getWakeThresholdSv();
+                const float sv = (kind == EchoController::MenuItemKind::Wake)
+                                     ? controller->getWakeThresholdSv()
+                                     : controller->getAlarmThresholdSv();
                 if (sv <= 0.0f)
                 {
                     display.print("нет");
                 }
                 else
                 {
-                    char value[8];
-                    if (sv >= 1.0f)
+                    char value[MENU_VALUE_BUF];
+                    const char *unit;
+                    if (sv >= MSIV_SCALE)
+                    {
+                        snprintf(value, sizeof(value), "%ld", (long)(sv / MSIV_SCALE));
+                        unit = " мЗв";
+                    }
+                    else if (sv >= MENU_WHOLE_UNIT)
+                    {
                         snprintf(value, sizeof(value), "%ld", (long)sv);
+                        unit = " мкЗв";
+                    }
                     else
-                        formatFloat(value, sizeof(value), sv, 3, 1); // "0.3"
+                    {
+                        formatFloat(value, sizeof(value), sv, MENU_VALUE_WIDTH, MENU_VALUE_DECIMALS); // "0.3", "0.4"
+                        unit = " мкЗв";
+                    }
                     display.setFont(DIGIT_FONT);
                     display.print(value);
                     display.setFont(MAIN_FONT);
-                    display.print(" мкЗв");
+                    display.print(unit);
                 }
             }
             else
             {
-                char label[32];
+                char label[MENU_LABEL_BUF];
                 formatMenuItemLabel(label, sizeof(label), i);
                 display.print(label);
             }
@@ -182,13 +199,13 @@ namespace EchoDisplay
         for (uint8_t i = 0; i < count; i++)
         {
             const int y = SUBMENU_TOP + i * SUBMENU_ROW_HEIGHT;
-            char label[32];
+            char label[MENU_LABEL_BUF];
             formatMenuItemLabel(label, sizeof(label), i);
 
             display.setFont(MAIN_FONT);
-            display.setCursor(0, y);
+            display.setCursor(MENU_CURSOR_X, y);
             display.print(i == cursor ? ">" : " ");
-            display.setCursor(8, y);
+            display.setCursor(MENU_LABEL_X, y);
             display.print(label);
 
             drawSubmenuRowIcon(y, controller->getMenuKind(i));
@@ -213,24 +230,9 @@ namespace EchoDisplay
             snprintf(buf, bufSize, "%s%s", title,
                      controller->getBeaconEnabled() ? "вкл" : "выкл");
             break;
-        case EchoController::MenuItemKind::Wake:
-        {
-            const float sv = controller->getWakeThresholdSv();
-            if (sv <= 0.0f)
-            {
-                snprintf(buf, bufSize, "%s%s", title, "нет");
-            }
-            else
-            {
-                char value[8];
-                formatFloat(value, sizeof(value), sv, 4, 1);
-                snprintf(buf, bufSize, "%s%s", title, value);
-            }
-            break;
-        }
-        case EchoController::MenuItemKind::Alarm:
-            snprintf(buf, bufSize, "%s%u", title, controller->getAlarmIntensity());
-            break;
+        // Note: MenuItemKind::Wake and ::Alarm have no string labels —
+        // renderMenu() draws them with mixed fonts (title + digit-font value +
+        // explicit мкЗв/мЗв unit).
         case EchoController::MenuItemKind::Sound:
         {
             const char *modeName;
@@ -302,19 +304,19 @@ namespace EchoDisplay
         drawSound();
         drawLight();
         drawUnits();
-        drawScreenIndicator();
+        drawModeIndicator();
     }
 
-    void Display::drawScreenIndicator()
+    void Display::drawModeIndicator()
     {
-        // Placeholder: unit bitmaps until dedicated screen icons are made.
-        if (controller->getScreen() == EchoController::Screen::Accumulated)
+        // Observe-mode icon (as before the redesign): static / dynamic.
+        if (controller->getIsModeObserveStatic())
         {
-            display.drawBitmap(112, 47, image_no_unit_bits, 15, 15, 1);
+            display.drawBitmap(ICON_COL_X, ICON_SCREEN_Y, image_mode_stat_bits, 15, 15, 1);
         }
         else
         {
-            display.drawBitmap(112, 47, image_unit_bits, 15, 15, 1);
+            display.drawBitmap(ICON_COL_X, ICON_SCREEN_Y, image_mode_dyn_bits, 15, 15, 1);
         }
     }
 
@@ -324,22 +326,22 @@ namespace EchoDisplay
         const auto percentage = controller->getBatteryLevelPercentage();
         const float voltage = controller->getBatteryLevelVoltage();
 
-        display.setCursor(0, 10);
+        display.setCursor(BATTERY_X, BATTERY_Y);
         display.setFont(&Bat6pt7b);
         char level = '0';
-        if (percentage >= 20)
+        if (percentage >= BAT_LEVEL_1_PCT)
         {
             level = '1';
         }
-        if (percentage >= 30)
+        if (percentage >= BAT_LEVEL_2_PCT)
         {
             level = '2';
         }
-        if (percentage >= 60)
+        if (percentage >= BAT_LEVEL_3_PCT)
         {
             level = '3';
         }
-        if (percentage >= 80)
+        if (percentage >= BAT_LEVEL_4_PCT)
         {
             level = '4';
         }
@@ -347,11 +349,11 @@ namespace EchoDisplay
         display.print(level);
         if (controller->getIsBatteryCharging())
         {
-            display.drawBitmap(17, 2, image_battery_charging_bits, 6, 10, 1);
+            display.drawBitmap(CHARGING_ICON_X, CHARGING_ICON_Y, image_battery_charging_bits, 6, 10, 1);
             return;
         }
         display.setFont(DIGIT_FONT);
-        display.print(voltage, 2);
+        display.print(voltage, BATTERY_VOLT_DECIMALS);
         display.print('B');
     }
 
@@ -362,12 +364,12 @@ namespace EchoDisplay
 
         if (controller->getIsUsingMicroSieverts())
         {
-            char dynRadiationStr[16];
-            formatFloat(dynRadiationStr, sizeof(dynRadiationStr), dynLevelSv, 6, 3);
+            char dynRadiationStr[STR_BUF];
+            formatFloat(dynRadiationStr, sizeof(dynRadiationStr), dynLevelSv, RATE_WIDTH_SV, RATE_DECIMALS_SV);
 
-            char statRadiationStr[16];
-            formatFloat(statRadiationStr, sizeof(statRadiationStr), statLevelSv, 6, 3);
-            display.setCursor(0, 20);
+            char statRadiationStr[STR_BUF];
+            formatFloat(statRadiationStr, sizeof(statRadiationStr), statLevelSv, RATE_WIDTH_SV, RATE_DECIMALS_SV);
+            display.setCursor(RADIATION_X, RADIATION_Y);
             display.setFont(MAIN_FONT);
             display.print("дин ");
             display.setFont(DIGIT_FONT);
@@ -384,12 +386,12 @@ namespace EchoDisplay
         {
             const float dynLevelR = controller->getDynamicRadiationLevel() / R_TO_SV_RATIO;
             const float statLevelR = controller->getStaticRadiationLevel() / R_TO_SV_RATIO;
-            char dynRadiationStr[16];
-            formatFloat(dynRadiationStr, sizeof(dynRadiationStr), dynLevelR, 7, 1);
+            char dynRadiationStr[STR_BUF];
+            formatFloat(dynRadiationStr, sizeof(dynRadiationStr), dynLevelR, RATE_WIDTH_R, RATE_DECIMALS_R);
 
-            char statRadiationStr[16];
-            formatFloat(statRadiationStr, sizeof(statRadiationStr), statLevelR, 7, 1);
-            display.setCursor(0, 20);
+            char statRadiationStr[STR_BUF];
+            formatFloat(statRadiationStr, sizeof(statRadiationStr), statLevelR, RATE_WIDTH_R, RATE_DECIMALS_R);
+            display.setCursor(RADIATION_X, RADIATION_Y);
             display.setFont(MAIN_FONT);
             display.print("дин ");
             display.setFont(DIGIT_FONT);
@@ -411,20 +413,20 @@ namespace EchoDisplay
         }
 
         const char *status;
-        if (observedLevelSv < 0.3f)
+        if (observedLevelSv < STATUS_T_NORM_BACKGROUND)
             status = "НОРМ.ФОН";
-        else if (observedLevelSv < 1.0f)
+        else if (observedLevelSv < STATUS_T_NORM_PLUS)
             status = "НОРМ+ФОН";
-        else if (observedLevelSv < 3.0f)
+        else if (observedLevelSv < STATUS_T_ELEVATED)
             status = "ПОВЫШЕН";
-        else if (observedLevelSv < 10.0f)
+        else if (observedLevelSv < STATUS_T_HIGH)
             status = "ВЫСОКИЙ";
-        else if (observedLevelSv < 100.0f)
+        else if (observedLevelSv < STATUS_T_DANGER)
             status = "ОПАСНОСТЬ";
         else
             status = "АВАРИЯ";
 
-        display.setCursor(0, 55);
+        display.setCursor(STATUS_X, STATUS_Y);
         display.setFont(LARGE_FONT);
         display.println(status);
     }
@@ -436,19 +438,19 @@ namespace EchoDisplay
         switch (soundMode)
         {
         case EchoController::SoundMode::NoSound:
-            display.drawBitmap(112, 1, image_volume_no_sound_bits, 18, 16, 1);
+            display.drawBitmap(ICON_COL_X, ICON_SOUND_Y, image_volume_no_sound_bits, 18, 16, 1);
             break;
 
         case EchoController::SoundMode::Beep:
-            display.drawBitmap(113, 1, image_volume_sound_bits, 14, 15, 1);
+            display.drawBitmap(ICON_COL_X + 1, ICON_SOUND_Y, image_volume_sound_bits, 14, 15, 1);
             break;
 
         case EchoController::SoundMode::Click:
-            display.drawBitmap(113, 1, image_volume_click_bits, 13, 15, 1);
+            display.drawBitmap(ICON_COL_X + 1, ICON_SOUND_Y, image_volume_click_bits, 13, 15, 1);
             break;
 
         default:
-            display.drawBitmap(112, 1, image_volume_no_sound_bits, 18, 16, 1);
+            display.drawBitmap(ICON_COL_X, ICON_SOUND_Y, image_volume_no_sound_bits, 18, 16, 1);
             break;
         }
     }
@@ -459,12 +461,12 @@ namespace EchoDisplay
         if (controller->getIsLightOn())
         {
             // light
-            display.drawBitmap(112, 16, image_light_bits, 16, 16, 1);
+            display.drawBitmap(ICON_COL_X, ICON_LIGHT_Y, image_light_bits, 16, 16, 1);
         }
         else
         {
             // no_ligth
-            display.drawBitmap(116, 17, image_no_ligth_bits, 8, 14, 1);
+            display.drawBitmap(ICON_COL_X + 4, ICON_LIGHT_Y + 1, image_no_ligth_bits, 8, 14, 1);
         }
     }
 
@@ -473,19 +475,19 @@ namespace EchoDisplay
         if (controller->getIsUsingMicroSieverts())
         {
             // mkSv/h units
-            display.drawBitmap(112, 32, image_unit_bits, 15, 15, 1);
+            display.drawBitmap(ICON_COL_X, ICON_UNITS_Y, image_unit_bits, 15, 15, 1);
         }
         else
         {
             // mkR/H units
-            display.drawBitmap(112, 32, image_no_unit_bits, 15, 15, 1);
+            display.drawBitmap(ICON_COL_X, ICON_UNITS_Y, image_no_unit_bits, 15, 15, 1);
         }
     }
 
     void Display::drawSplash()
     {
         // echo_splash
-        display.drawBitmap(0, 0, image_echo_splash_bits, 128, 64, 1);
+        display.drawBitmap(0, 0, image_echo_splash_bits, SCREEN_WIDTH, SCREEN_HEIGHT, 1);
     }
 
     void Display::turnOn()
@@ -501,13 +503,13 @@ namespace EchoDisplay
     void Display::drawUptime()
     {
         display.setFont(DIGIT_FONT);
-        char uptimeStr[16];
+        char uptimeStr[STR_BUF];
 
         formatUptime(
             uptimeStr,
             sizeof(uptimeStr),
             controller->getUptimeSeconds());
-        display.setCursor(58, 10);
+        display.setCursor(UPTIME_X, UPTIME_Y);
         display.print(uptimeStr);
     }
 
@@ -551,10 +553,10 @@ namespace EchoDisplay
         size_t outSize,
         uint32_t uptimeSeconds)
     {
-        const uint32_t days = uptimeSeconds / 86400;
-        const uint32_t hours = (uptimeSeconds % 86400) / 3600;
-        const uint32_t minutes = (uptimeSeconds % 3600) / 60;
-        const uint32_t seconds = uptimeSeconds % 60;
+        const uint32_t days = uptimeSeconds / SECONDS_PER_DAY;
+        const uint32_t hours = (uptimeSeconds % SECONDS_PER_DAY) / SECONDS_PER_HOUR;
+        const uint32_t minutes = (uptimeSeconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
+        const uint32_t seconds = uptimeSeconds % SECONDS_PER_MINUTE;
 
         if (days > 0)
         {

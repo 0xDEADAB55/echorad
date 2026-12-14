@@ -53,8 +53,9 @@ namespace EchoDisplay
         static constexpr int MENU_CURSOR_X = 0;             // Cursor ">" column
         static constexpr int MENU_LABEL_X = 8;              // Label column (after the cursor)
         static constexpr int MENU_LABEL_BUF = 32;           // Label string buffer (bytes)
-        // Rows that fit fully between MENU_TOP and the bottom edge:
-        // (64 - 8 top - 8 text) / 10 + 1 = 5
+        // Visible menu rows: (64 - 8 top - 8 text) / 10 + 2 = 6.
+        // The +2 makes the 6th row partially visible on purpose (its bottom
+        // ~2 px are clipped) as a hint that the menu scrolls.
         static constexpr int MENU_VISIBLE_ROWS =
             (SCREEN_HEIGHT - MENU_TOP - TEXT_HEIGHT) / MENU_ROW_HEIGHT + 2;
 
@@ -110,11 +111,12 @@ namespace EchoDisplay
         static constexpr int ICON_UNITS_Y = 32;
         static constexpr int ICON_SCREEN_Y = 47;
 
-        // --- Wake threshold value (menu row) ---
-        static constexpr int WAKE_VALUE_BUF = 8;       // Value string buffer
-        static constexpr int WAKE_VALUE_WIDTH = 3;     // formatFloat field width
-        static constexpr int WAKE_VALUE_DECIMALS = 1;  // Decimals for sub-1 values
-        static constexpr float WAKE_WHOLE_UNIT = 1.0f; // ≥ this → print as integer
+        // --- Dose value rendering (wake / alarm menu rows) ---
+        static constexpr int MENU_VALUE_BUF = 8;       // Value string buffer
+        static constexpr int MENU_VALUE_WIDTH = 3;     // formatFloat field width
+        static constexpr int MENU_VALUE_DECIMALS = 1;  // Decimals for sub-1 values
+        static constexpr float MENU_WHOLE_UNIT = 1.0f; // ≥ this → print as integer
+        static constexpr float MSIV_SCALE = 1000.0f;   // µSv per 1 mSv (mSv display)
 
         // --- Time formatting ---
         static constexpr uint32_t SECONDS_PER_MINUTE = 60;
@@ -132,7 +134,7 @@ namespace EchoDisplay
         void drawSound();
         void drawLight();
         void drawUnits();
-        void drawScreenIndicator();
+        void drawModeIndicator();
         void formatMenuItemLabel(char *buf, size_t bufSize, uint8_t index);
         void drawSubmenuRowIcon(int y, EchoController::MenuItemKind kind);
         void drawBatteryLevel();

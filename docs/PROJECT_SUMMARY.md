@@ -17,8 +17,8 @@ footprint, S140 SoftDevice, UF2 bootloader). Custom PCB designed in KiCad/EasyED
 | Buzzer | `PIN_002` (P0.02) | `tone()` |
 | Pulse indicator LED | `PIN_017` (P0.17) | 50 ms blink per pulse |
 | Onboard red LED | `PIN_015` (P0.15) | nice!nano clone "LED" |
-| Button K1 "sound" → **Up** | `PIN_104` | CHANGE ISR (flag only); menu up |
-| Button K2 "light" → **Down** | `PIN_011` | CHANGE ISR (flag only); menu down |
+| Button K1 "sound" → **Up** | `PIN_104` | CHANGE ISR (flag only); menu up; on screens: cycle sound mode |
+| Button K2 "light" → **Down** | `PIN_011` | CHANGE ISR (flag only); menu down; on screens: toggle light |
 | Button K3 "units" → **Select** | `PIN_100` | CHANGE ISR (flag only); menu/select, cycles values |
 | Button K4 "mode" → **Switch** | `PIN_024` | short = screen switch; long (700 ms) = display on/off |
 | I²C OLED | `Wire.setPins(PIN_115, PIN_113)` | SDA=P1.15, SCL=P1.13, 100 kHz |
@@ -52,9 +52,10 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
   <10.0 ВЫСОКИЙ, <100.0 ОПАСНОСТЬ, else АВАРИЯ (µSv/h). Right icon column.
   `repaint()` dispatches on UiState: main screen / accumulated-dose screen (mock:
   "НАКОПЛЕНО" + dose + "с сброса") / top menu (no title; 10 px pitch = 2 px gap,
-  8 px top margin, cursor-follow scroll showing 5 of 8 rows) / Indication
+  8 px top margin, cursor-follow scroll showing 6 of 8 rows (6th partially
+  visible on purpose — scroll hint) / Indication
   submenu (16 px rows with sound/light icons). Icon column: sound, light, units,
-  screen indicator (placeholder = unit bitmaps until dedicated icons are made).
+  observe-mode icon (image_mode_stat/dyn — its pre-redesign slot).
 - `lib/FontTimesNR|FontFreeMono|FontBat6|FontBahamas` — GFX font headers
   (Times New Roman Cyrillic 6 pt main font, FreeMono digits, Bat6 battery glyph).
 
@@ -105,12 +106,14 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
 - `impulseReceived` declared `volatile uint32_t` but assigned `false`; RadSens `init()`
   never called explicitly (constructor handles I²C). `Controller::init()` only stamps
   the accumulated-dose reset timestamp.
-- Redesign leftovers (2026-12-14): `image_mode_dyn/stat_bits` no longer drawn (observe
-  moved into the menu as text "динам/стат"); wake threshold prints its unit explicitly
-  ("Пробужд: 100 мкЗв" — digit-font value + main-font unit, same technique as the
-  radiation lines; always мкЗв, never converted to R); screen-switch indicator reuses
-  the unit bitmaps (user will redo icon content manually); accumulated dose /
-  Bluetooth / wake-up / alarm are mocked (see mock seams above).
+- Redesign leftovers (2026-12-14): wake and alarm dose values print their unit
+  explicitly ("Пробужд: 100 мкЗв" / "Сигнал: 1 мЗв" — digit-font value + main-font
+  unit, same technique as the radiation lines). Alarm presets: [нет, 0.44, 1, 10,
+  100, 1000] µSv — 0.44 ≈ 50 µR/h = slightly above background = lowest alarm
+  level; ≥1000 prints as мЗв. Wake presets unchanged: [нет, 0.3, 1, 3, 10, 100].
+  Alarm intensity 1–3 removed. Accumulated dose / Bluetooth / wake-up / alarm are
+  mocked (see mock seams above). The 4th icon-column slot shows the observe-mode
+  icon again (image_mode_stat/dyn, as before the redesign).
 - Unused code (audited 2026-12-14): `RED_LED` (main.cpp), `loops`/`frame` counters
   (write-only), `BatteryChargingCallback` typedef, `Display::clear/print/printNumber`
   (never called), `Display::isUsbConnected` (declared, never defined or called),
