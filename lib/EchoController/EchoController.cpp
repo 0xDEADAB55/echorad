@@ -1,12 +1,13 @@
 #include <EchoController.h>
 #include <math.h>
 #include <nrf52_erratas.h>
+#include <InternalFileSystem.h> // LittleFS on internal flash (settings persistence)
 
 namespace EchoController
 {
     namespace
     {
-        // Top-level menu (8 items; rendered as 8 rows of 8 px, no title).
+        // Top-level menu (11 items; scrollable, no title).
         constexpr MenuItemDef TOP_MENU[] = {
             {MenuItemKind::Units, "Единицы: "},
             {MenuItemKind::Indication, "Индикация"},
@@ -14,7 +15,10 @@ namespace EchoController
             {MenuItemKind::ResetDose, "Сброс дозы"},
             {MenuItemKind::Beacon, "Bluetooth: "},
             {MenuItemKind::Wake, "Пробужд: "},
-            {MenuItemKind::Alarm, "Сигнал: "},
+            {MenuItemKind::LevelAlarm, "Трев.уров "},
+            {MenuItemKind::Alarm, "Трев.нак "},
+            {MenuItemKind::AutoOff, "Автооткл: "},
+            {MenuItemKind::FactoryReset, "Сброс настр."},
             {MenuItemKind::Return, "Возврат"},
         };
         constexpr uint8_t TOP_MENU_COUNT = sizeof(TOP_MENU) / sizeof(TOP_MENU[0]);
@@ -34,31 +38,106 @@ namespace EchoController
         // Alarm dose presets (µSv); 0 = no alarm. 0.44 µSv/h ≈ 50 µR/h —
         // slightly above normal background: the lowest alarm level; the rest
         // escalate to 1 mSv (rendered as мЗв).
-        constexpr float ALARM_PRESETS[] = {0.0f, 0.44f, 1.0f, 10.0f, 100.0f, 1000.0f};
+        constexpr float ALARM_PRESETS[] = {0.0f, 0.001f, 0.44f, 1.0f, 10.0f, 100.0f, 1000.0f};
         constexpr uint8_t ALARM_PRESET_COUNT = sizeof(ALARM_PRESETS) / sizeof(ALARM_PRESETS[0]);
+
+        // Current-level alarm presets (µSv/h); 0 = no level alarm.
+        constexpr float LEVEL_ALARM_PRESETS[] = {0.0f,0.05f, 0.5f, 1.0f, 3.0f, 10.0f, 100.0f};
+        constexpr uint8_t LEVEL_ALARM_PRESET_COUNT = sizeof(LEVEL_ALARM_PRESETS) / sizeof(LEVEL_ALARM_PRESETS[0]);
+
+        // Snooze delays for the level alarm (seconds); index 0 = off.
+        constexpr uint32_t SNOOZE_SECONDS[] = {0, 300, 3600, 21600, 43200}; // off, 5m, 1h, 6h, 12h
+
+        // Auto display-off timer (seconds); index 0 = 1 m (default); 0 = never.
+        constexpr uint32_t AUTO_OFF_SECONDS[] = {60, 300, 1800, 3600, 0}; // 1m, 5m, 30m, 1h, never
+        constexpr uint8_t AUTO_OFF_COUNT = sizeof(AUTO_OFF_SECONDS) / sizeof(AUTO_OFF_SECONDS[0]);
 
         // Geiger pulse sound feedback (onGeigerPulseReceived).
         constexpr uint32_t BEEP_FREQ_HZ = 3000;   // Beep tone frequency
         constexpr uint32_t BEEP_DURATION_MS = 50; // Beep duration
         constexpr uint32_t CLICK_DURATION_MS = 3; // Click duration
+
+        // Persisted settings (LittleFS file on internal flash). Written only on
+        // menu exit; read at boot. Bump SETTINGS_VERSION when the blob layout
+        // changes. Thresholds are stored as values (not preset indices), so
+        // editing the preset lists can never scramble a saved configuration.
+        constexpr char SETTINGS_PATH[] = "/echorad.cfg";
+        constexpr uint32_t SETTINGS_MAGIC = 0x45434831ul; // "ECH1"
+        constexpr uint8_t SETTINGS_VERSION = 2;
+
+        struct SettingsBlob
+        {
+            uint32_t magic;
+            uint8_t version;
+            uint8_t units;   // isUsingMicroSieverts
+            uint8_t sound;   // SoundMode
+            uint8_t light;   // isLightOn
+            uint8_t observe; // isModeStatic
+            uint8_t beacon;  // beaconEnabled
+            float wakeSv;    // Threshold values — resolved to preset indices at load
+            float levelSv;
+            float alarmSv;
+            uint8_t autoOffIdx;
+        };
+
+        // Index of the preset matching `sv` within a small delta (floats are
+        // never compared with ==); 0 ("нет") when nothing matches. The delta is
+        // just a small number
+        uint8_t findPresetIndex(const float *presets, uint8_t count, float sv)
+        {
+            for (uint8_t i = 0; i < count; i++)
+            {
+                const float a = fabsf(presets[i]);
+                const float b = fabsf(sv);
+                if (fabs(a-b)<1e-6f) return i;
+            }
+            return 0;
+        }
+
+        // Persisted accumulated dose — separate file, written only when the
+        // unsaved dose grows by at least DOSE_SAVE_DELTA (never at boot).
+        // "Сброс дозы" forces an immediate save so the zero survives reboot.
+        constexpr char DOSE_PATH[] = "/echorad.dose";
+        constexpr uint32_t DOSE_MAGIC = 0x45434832ul; // "ECH2"
+        constexpr uint8_t DOSE_VERSION = 1;
+        constexpr float DOSE_SAVE_DELTA = 10.0f; // µSv since the last save
+
+        struct DoseBlob
+        {
+            uint32_t magic;
+            uint8_t version;
+            float doseSv;      // Accumulated dose at save time
+            uint32_t sinceSec; // Seconds since reset at save time
+        };
     }
 
     void Controller::init()
     {
         accumulatedSinceMs = millis();
+        lastActivityMs = millis();
+        InternalFS.begin();
+        loadSettings();
+        loadDose();
     }
 
     void Controller::tick()
     {
         uint32_t now = millis();
+        updateAudio(now);
         if ((now - lastDisplayUpdate) > DISPLAY_UPDATE_PERIOD_MS)
         {
             dynamicRadiationLevel = radSens->getRadIntensyDynamic() * R_TO_SV_RATIO;
             staticRadiationLevel = radSens->getRadIntensyStatic() * R_TO_SV_RATIO;
-            accumulateDose(DISPLAY_UPDATE_PERIOD_MS / MS_PER_HOUR); // Mock seam
+            // Integrate over the real elapsed time (wake gaps may be sparse).
+            accumulateDose((now - lastDisplayUpdate) / MS_PER_HOUR);
+            // Persist only when the unsaved dose reaches the delta (no write at boot).
+            if (accumulatedDoseSv - doseSavedSv >= DOSE_SAVE_DELTA)
+                saveDose();
             lastDisplayUpdate = now;
             updateUI();
         }
+        checkAlarms(now);
+        checkAutoOff(now);
         if ((now - lastBatterySample) > BATTERY_SAMPLE_PERIOD_MS)
         {
 
@@ -84,10 +163,37 @@ namespace EchoController
 
     void Controller::onButton(ButtonId id, bool isLongPress)
     {
+        lastActivityMs = millis(); // Any button resets the auto-off timer
+
         // Any button wakes the display (legacy behaviour).
         if (!isDisplayOn)
         {
             isDisplayOn = true;
+            updateUI();
+            return;
+        }
+
+        // While ringing the alarm is modal: Up/Down cycle the snooze/off mode,
+        // Select applies it, Switch resets both selections to the defaults and
+        // applies. While snoozing the device behaves normally — the state machine
+        // keeps running and the alarm screen returns if it re-rings.
+        if (alarmState == AlarmState::Ringing)
+        {
+            if (!isLongPress)
+            {
+                if (id == ButtonId::Up)
+                    cycleAlarmSnooze(-1);
+                else if (id == ButtonId::Down)
+                    cycleAlarmSnooze(1);
+                else if (id == ButtonId::Select)
+                    applyAlarmSnooze();
+                else if (id == ButtonId::Switch) {
+                    levelSnoozeIndex = 1;
+                    accAlarmIndex = 1;
+                    applyAlarmSnooze();
+                }
+
+            }
             updateUI();
             return;
         }
@@ -134,6 +240,8 @@ namespace EchoController
                 menuCursor = (menuCursor + 1) % TOP_MENU_COUNT;
             else if (id == ButtonId::Select)
                 activateTopMenuItem();
+            else if (id == ButtonId::Switch)
+                exitMenu(); // Switch = "back": leave the menu (saves settings)
             break;
 
         case UiState::Submenu:
@@ -143,6 +251,8 @@ namespace EchoController
                 submenuCursor = (submenuCursor + 1) % INDICATION_MENU_COUNT;
             else if (id == ButtonId::Select)
                 activateSubmenuItem();
+            else if (id == ButtonId::Switch)
+                uiState = UiState::Menu; // Switch = "<- Назад" (not an exit: no save)
             break;
         }
 
@@ -176,10 +286,18 @@ namespace EchoController
         case MenuItemKind::Alarm:
             cycleAlarmPreset();
             break;
+        case MenuItemKind::LevelAlarm:
+            cycleLevelAlarmPreset();
+            break;
+        case MenuItemKind::AutoOff:
+            cycleAutoOff();
+            break;
+        case MenuItemKind::FactoryReset:
+            factoryReset();
+            break;
         case MenuItemKind::Return:
-            // Spec: "Возврат" goes to the default screen.
-            uiState = UiState::ScreenView;
-            screen = Screen::Main;
+            // Spec: "Возврат" goes to the default screen (and saves settings).
+            exitMenu();
             break;
         default:
             break;
@@ -208,13 +326,392 @@ namespace EchoController
     void Controller::cycleWakePreset()
     {
         wakePresetIndex = (wakePresetIndex + 1) % WAKE_PRESET_COUNT;
-        applyWakeUpPolicy();
+        wakeLatch = false; // Re-arm: a lower threshold may already be exceeded
     }
 
     void Controller::cycleAlarmPreset()
     {
         alarmPresetIndex = (alarmPresetIndex + 1) % ALARM_PRESET_COUNT;
-        // TODO: trigger the alarm (sound/blink) once the dose reaches this threshold.
+        accAlarmOff = false; // Changing the threshold re-arms the alarm
+    }
+
+    void Controller::cycleLevelAlarmPreset()
+    {
+        levelPresetIndex = (levelPresetIndex + 1) % LEVEL_ALARM_PRESET_COUNT;
+        levelAlarmOff = false; // Changing the threshold re-arms the alarm
+    }
+
+    void Controller::cycleAutoOff()
+    {
+        autoOffIndex = (autoOffIndex + 1) % AUTO_OFF_COUNT;
+    }
+
+    void Controller::bumpAccAlarmThreshold()
+    {
+        // "Next dose value": advance to the next preset (wraps at the top).
+        alarmPresetIndex = (alarmPresetIndex + 1) % ALARM_PRESET_COUNT;
+        saveSettings();
+    }
+
+    void Controller::exitMenu()
+    {
+        // Leaving the menu ("Возврат" or Switch-back): go to the default screen
+        // and persist the settings — the only place they are written.
+        uiState = UiState::ScreenView;
+        screen = Screen::Main;
+        saveSettings();
+    }
+
+    void Controller::factoryReset()
+    {
+        // Wipe both persisted files and restore the compiled defaults in RAM
+        // (maintenance/debug action; the files are NOT rewritten here).
+        InternalFS.remove(SETTINGS_PATH);
+        InternalFS.remove(DOSE_PATH);
+
+        isUsingMicroSieverts = false; // member-initializer defaults
+        soundMode = SoundMode::Beep;
+        isLightOn = true;
+        isModeStatic = true;
+        beaconEnabled = false;
+        wakePresetIndex = 0;
+        levelPresetIndex = 0;
+        alarmPresetIndex = 0;
+        autoOffIndex = 0;
+
+        accumulatedDoseSv = 0;
+        doseSavedSv = 0;
+        accumulatedSinceMs = millis();
+        accAlarmOff = false;
+        levelAlarmOff = false;
+        wakeLatch = false;
+        levelSnoozeIndex = 1;
+        accAlarmIndex = 1;
+        alarmState = AlarmState::Idle;
+        alarmKind = AlarmKind::None;
+        updateUI();
+    }
+
+    // --- Settings persistence (LittleFS; saved only on menu exit) ---
+
+    void Controller::loadSettings()
+    {
+        if (!InternalFS.exists(SETTINGS_PATH))
+            return; // First boot: keep the compiled defaults
+
+        Adafruit_LittleFS_Namespace::File file =
+            InternalFS.open(SETTINGS_PATH, Adafruit_LittleFS_Namespace::FILE_O_READ);
+        if (!file)
+            return;
+
+        SettingsBlob blob;
+        const int got = file.read(&blob, sizeof(blob));
+        file.close();
+        if (got != (int)sizeof(blob) || blob.magic != SETTINGS_MAGIC ||
+            blob.version != SETTINGS_VERSION)
+            return; // Corrupt or incompatible file: keep defaults
+
+        isUsingMicroSieverts = blob.units != 0;
+        if (blob.sound < (uint8_t)SoundMode::_Count)
+            soundMode = (SoundMode)blob.sound;
+        isLightOn = blob.light != 0;
+        isModeStatic = blob.observe != 0;
+        beaconEnabled = blob.beacon != 0;
+        // Thresholds arrive as values; resolve them against the current preset
+        // lists. A value no longer listed (preset removed) falls back to 0.
+        wakePresetIndex = findPresetIndex(WAKE_PRESETS, WAKE_PRESET_COUNT, blob.wakeSv);
+        levelPresetIndex = findPresetIndex(LEVEL_ALARM_PRESETS, LEVEL_ALARM_PRESET_COUNT, blob.levelSv);
+        alarmPresetIndex = findPresetIndex(ALARM_PRESETS, ALARM_PRESET_COUNT, blob.alarmSv);
+        if (blob.autoOffIdx < AUTO_OFF_COUNT)
+            autoOffIndex = blob.autoOffIdx;
+    }
+
+    void Controller::saveSettings()
+    {
+        SettingsBlob blob = {
+            SETTINGS_MAGIC, SETTINGS_VERSION,
+            (uint8_t)(isUsingMicroSieverts ? 1 : 0), (uint8_t)soundMode,
+            (uint8_t)(isLightOn ? 1 : 0), (uint8_t)(isModeStatic ? 1 : 0),
+            (uint8_t)(beaconEnabled ? 1 : 0),
+            getWakeThresholdSv(), getLevelAlarmThresholdSv(), getAlarmThresholdSv(),
+            autoOffIndex};
+
+        Adafruit_LittleFS_Namespace::File file =
+            InternalFS.open(SETTINGS_PATH, Adafruit_LittleFS_Namespace::FILE_O_WRITE);
+        if (!file)
+            return;
+        // FILE_O_WRITE opens RDWR|CREAT at END *without* truncating — rewind
+        // and cut so each save rewrites the file instead of appending to it
+        // (appending made every load read the oldest bytes).
+        file.seek(0);
+        file.truncate(0);
+        file.write((const uint8_t *)&blob, sizeof(blob));
+        file.close();
+    }
+
+    // --- Dose persistence (separate file; delta-triggered) ---
+
+    void Controller::loadDose()
+    {
+        if (!InternalFS.exists(DOSE_PATH))
+            return; // First boot: start from zero
+
+        Adafruit_LittleFS_Namespace::File file =
+            InternalFS.open(DOSE_PATH, Adafruit_LittleFS_Namespace::FILE_O_READ);
+        if (!file)
+            return;
+
+        DoseBlob blob;
+        const int got = file.read(&blob, sizeof(blob));
+        file.close();
+        if (got != (int)sizeof(blob) || blob.magic != DOSE_MAGIC ||
+            blob.version != DOSE_VERSION)
+            return; // Corrupt or incompatible: start from zero
+
+        accumulatedDoseSv = blob.doseSv;
+        doseSavedSv = blob.doseSv;
+        // Restore the "since reset" clock. millis() wraps at ~49.7 days, so clamp
+        // the stored value to keep the difference arithmetic valid.
+        const uint32_t sinceMs =
+            blob.sinceSec > 4294967ul ? 4294967000ul : blob.sinceSec * 1000;
+        accumulatedSinceMs = millis() - sinceMs;
+    }
+
+    void Controller::saveDose()
+    {
+        DoseBlob blob = {
+            DOSE_MAGIC, DOSE_VERSION, accumulatedDoseSv,
+            (uint32_t)((millis() - accumulatedSinceMs) / 1000)};
+
+        Adafruit_LittleFS_Namespace::File file =
+            InternalFS.open(DOSE_PATH, Adafruit_LittleFS_Namespace::FILE_O_WRITE);
+        if (!file)
+            return;
+        file.seek(0); // see saveSettings: FILE_O_WRITE appends otherwise
+        file.truncate(0);
+        file.write((const uint8_t *)&blob, sizeof(blob));
+        file.close();
+        doseSavedSv = accumulatedDoseSv;
+    }
+
+    // --- Alarm / wake engine ---
+
+    void Controller::updateAudio(uint32_t now)
+    {
+        if (alarmState == AlarmState::Ringing && now >= nextBeepAtMs)
+        {
+            // 1 s beep, 1 s silence, until the ring timeout (checkAlarms).
+            buzzCallback(BEEP_FREQ_HZ, ALARM_BEEP_MS);
+            nextBeepAtMs = now + ALARM_BEEP_MS + ALARM_GAP_MS;
+        }
+        if (wakeBeepsRemaining > 0 && now >= nextWakeBeepAtMs)
+        {
+            // Wake sequence: three 1 s beeps with short gaps.
+            buzzCallback(BEEP_FREQ_HZ, WAKE_BEEP_MS);
+            wakeBeepsRemaining--;
+            nextWakeBeepAtMs = now + WAKE_BEEP_MS + WAKE_BEEP_GAP_MS;
+        }
+    }
+
+    void Controller::checkAlarms(uint32_t now)
+    {
+        // Alarms and wake are deferred while the user is actively in a menu
+        // (display on): they fire after the menu exit — which saves the settings
+        // first. With the display off they still fire; the user must not sleep
+        // through a real event.
+        const bool deferAlarm = (uiState != UiState::ScreenView) && isDisplayOn;
+
+        // Wake-up: accumulated dose reached the (non-zero) threshold once.
+        const float wake = getWakeThresholdSv();
+        if (wake > 0.0f && accumulatedDoseSv >= wake && !wakeLatch && !deferAlarm)
+        {
+            wakeLatch = true;
+            fireWake(now);
+        }
+
+        if (alarmState != AlarmState::Idle)
+        {
+            if (alarmState == AlarmState::Ringing)
+            {
+                if (now - ringStartMs >= ALARM_RING_MS)
+                    onRingTimeout(now);
+            }
+            else if (now >= snoozeUntilMs) // Snoozing
+            {
+                if (alarmConditionTrue())
+                    startRinging(now, alarmKind);
+                else
+                    endAlarm();
+            }
+            return;
+        }
+
+        // Level alarm: observed rate crossed the threshold.
+        const float levelThreshold = getLevelAlarmThresholdSv();
+        if (levelThreshold > 0.0f && !levelAlarmOff && !deferAlarm &&
+            getObservedLevelSv() >= levelThreshold)
+        {
+            startRinging(now, AlarmKind::Level);
+            return;
+        }
+
+        // Accumulated alarm: dose crossed the threshold.
+        const float accThreshold = getAlarmThresholdSv();
+        if (accThreshold > 0.0f && !accAlarmOff && !deferAlarm &&
+            accumulatedDoseSv >= accThreshold)
+        {
+            startRinging(now, AlarmKind::Accumulated);
+        }
+    }
+
+    bool Controller::alarmConditionTrue() const
+    {
+        if (alarmKind == AlarmKind::Level)
+            return getLevelAlarmThresholdSv() > 0.0f &&
+                   getObservedLevelSv() >= getLevelAlarmThresholdSv();
+        if (alarmKind == AlarmKind::Accumulated)
+            return getAlarmThresholdSv() > 0.0f &&
+                   accumulatedDoseSv >= getAlarmThresholdSv();
+        return false;
+    }
+
+    void Controller::onRingTimeout(uint32_t now)
+    {
+        if (alarmKind == AlarmKind::Level)
+        {
+            if (levelSnoozeIndex == 0)
+            {
+                levelAlarmOff = true; // "off": suppress until the threshold changes
+                endAlarm();
+            }
+            else
+            {
+                snoozeUntilMs = now + SNOOZE_SECONDS[levelSnoozeIndex] * 1000;
+                alarmState = AlarmState::Snoozing;
+                updateUI();
+            }
+        }
+        else // Accumulated
+        {
+            if (accAlarmIndex == 0)
+            {
+                accAlarmOff = true; // "off": suppress until reset/threshold change
+                endAlarm();
+            }
+            else
+            {
+                // "Next dose value": raise the threshold; checkAlarms re-evaluates.
+                bumpAccAlarmThreshold();
+                endAlarm();
+            }
+        }
+    }
+
+    void Controller::startRinging(uint32_t now, AlarmKind kind)
+    {
+        alarmKind = kind;
+        alarmState = AlarmState::Ringing;
+        ringStartMs = now;
+        nextBeepAtMs = now; // Beep immediately
+        // Fresh snooze selection per cycle (defaults: 5 m / next value).
+        levelSnoozeIndex = 1;
+        accAlarmIndex = 1;
+        isDisplayOn = true; // Wake the display
+        updateUI();
+    }
+
+    void Controller::endAlarm()
+    {
+        alarmState = AlarmState::Idle;
+        alarmKind = AlarmKind::None;
+        updateUI();
+    }
+
+    void Controller::cycleAlarmSnooze(int dir)
+    {
+        if (alarmKind == AlarmKind::Level)
+        {
+            levelSnoozeIndex =
+                (levelSnoozeIndex + dir + SNOOZE_MODE_COUNT) % SNOOZE_MODE_COUNT;
+            if (alarmState == AlarmState::Snoozing)
+            {
+                // While snoozing the new selection applies right away.
+                if (levelSnoozeIndex == 0)
+                {
+                    levelAlarmOff = true;
+                    endAlarm();
+                }
+                else
+                {
+                    snoozeUntilMs = millis() + SNOOZE_SECONDS[levelSnoozeIndex] * 1000;
+                }
+            }
+            // While Ringing the selection is applied by Select — or, if the
+            // user never presses it, by the ring timeout (checkAlarms).
+        }
+        else
+        {
+            accAlarmIndex =
+                (accAlarmIndex + dir + ACC_ALARM_MODE_COUNT) % ACC_ALARM_MODE_COUNT;
+        }
+    }
+
+    void Controller::applyAlarmSnooze()
+    {
+        const uint32_t now = millis();
+        if (alarmKind == AlarmKind::Level)
+        {
+            if (levelSnoozeIndex == 0)
+            {
+                levelAlarmOff = true; // "off": suppress until the threshold changes
+                endAlarm();
+            }
+            else if (alarmState == AlarmState::Ringing)
+            {
+                // Stop ringing now; re-check after the selected delay.
+                snoozeUntilMs = now + SNOOZE_SECONDS[levelSnoozeIndex] * 1000;
+                alarmState = AlarmState::Snoozing;
+                updateUI();
+            }
+            else // Snoozing: re-time with the current selection.
+            {
+                snoozeUntilMs = now + SNOOZE_SECONDS[levelSnoozeIndex] * 1000;
+                updateUI();
+            }
+        }
+        else
+        {
+            if (accAlarmIndex == 0)
+            {
+                accAlarmOff = true; // "off": suppress until reset/threshold change
+                endAlarm();
+            }
+            else
+            {
+                // "Next dose value": raise the threshold now and stop ringing.
+                bumpAccAlarmThreshold();
+                endAlarm();
+            }
+        }
+    }
+
+    void Controller::fireWake(uint32_t now)
+    {
+        isDisplayOn = true;
+        wakeBeepsRemaining = WAKE_BEEP_COUNT;
+        nextWakeBeepAtMs = now;
+        updateUI();
+    }
+
+    void Controller::checkAutoOff(uint32_t now)
+    {
+        if (!isDisplayOn || alarmState == AlarmState::Ringing)
+            return; // The alarm keeps the display on
+        const uint32_t timeoutMs = AUTO_OFF_SECONDS[autoOffIndex] * 1000;
+        if (timeoutMs == 0 || now - lastActivityMs < timeoutMs)
+            return; // Never, or still active
+        isDisplayOn = false;
+        updateUI();
     }
 
     // --- UI state accessors ---
@@ -283,16 +780,50 @@ namespace EchoController
         return ALARM_PRESETS[alarmPresetIndex];
     }
 
+    AlarmState Controller::getAlarmState() const
+    {
+        return alarmState;
+    }
+
+    AlarmKind Controller::getAlarmKind() const
+    {
+        return alarmKind;
+    }
+
+    float Controller::getObservedLevelSv() const
+    {
+        return isModeStatic ? staticRadiationLevel : dynamicRadiationLevel;
+    }
+
+    float Controller::getLevelAlarmThresholdSv() const
+    {
+        return LEVEL_ALARM_PRESETS[levelPresetIndex];
+    }
+
+    uint32_t Controller::getLevelSnoozeSeconds() const
+    {
+        return SNOOZE_SECONDS[levelSnoozeIndex];
+    }
+
+    uint8_t Controller::getAccAlarmOffMode() const
+    {
+        return accAlarmIndex;
+    }
+
+    uint32_t Controller::getAutoOffSeconds() const
+    {
+        return AUTO_OFF_SECONDS[autoOffIndex];
+    }
+
+    bool Controller::isTimingCritical() const
+    {
+        return alarmState == AlarmState::Ringing || wakeBeepsRemaining > 0;
+    }
+
     void Controller::setBeaconMode(bool enabled)
     {
         beaconEnabled = enabled;
         // TODO: enable/disable BLE beacon (mock for now)
-    }
-
-    void Controller::applyWakeUpPolicy()
-    {
-        // TODO: when accumulated dose >= getWakeThresholdSv() (if non-zero),
-        // wake the display and trigger the alarm at alarmIntensity.
     }
 
     // --- Accumulated dose (mock) ---
@@ -309,14 +840,16 @@ namespace EchoController
 
     void Controller::accumulateDose(float deltaHours)
     {
-        // TODO: integrate the observed dose rate into accumulatedDoseSv.
-        (void)deltaHours;
+        accumulatedDoseSv += getObservedLevelSv() * deltaHours;
     }
 
     void Controller::resetAccumulatedDose()
     {
         accumulatedDoseSv = 0;
         accumulatedSinceMs = millis();
+        accAlarmOff = false; // Reset re-arms the accumulated alarm
+        wakeLatch = false;   // ... and the wake-up latch
+        saveDose();          // Force: the zero must survive a power cycle
     }
 
     float Controller::getBatteryLevelVoltage() const

@@ -20,7 +20,7 @@ footprint, S140 SoftDevice, UF2 bootloader). Custom PCB designed in KiCad/EasyED
 | Button K1 "sound" → **Up** | `PIN_104` | CHANGE ISR (flag only); menu up; on screens: cycle sound mode |
 | Button K2 "light" → **Down** | `PIN_011` | CHANGE ISR (flag only); menu down; on screens: toggle light |
 | Button K3 "units" → **Select** | `PIN_100` | CHANGE ISR (flag only); menu/select, cycles values |
-| Button K4 "mode" → **Switch** | `PIN_024` | short = screen switch; long (700 ms) = display on/off |
+| Button K4 "mode" → **Switch** | `PIN_024` | short = screen switch (back inside menu); long (700 ms) = display on/off |
 | I²C OLED | `Wire.setPins(PIN_115, PIN_113)` | SDA=P1.15, SCL=P1.13, 100 kHz |
 
 Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrupt).
@@ -39,20 +39,50 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
     100-sample rolling average, charging via `USBREGSTATUS` VBUSDETECT,
     voltage→% interpolation table (4.15 V=100 % … 3.50 V=5 %).
   - UI state (redesign 2026-12-14): `onButton(ButtonId, isLongPress)` is a state machine
-    over `UiState {ScreenView, Menu, Submenu}` × `Screen {Main, Accumulated}`.
-    Settings: SoundMode {NoSound, Beep, Click}, µSv/h vs mR/h, static/dynamic observe,
-    display on/off (long-press Switch; any button wakes a turned-off display),
-    beacon/wake/alarm (mocked). Menus are data-driven (`TOP_MENU` / `INDICATION_MENU`,
-    .cpp anonymous namespace). Mock seams (bodies = TODO): `accumulateDose()` (called
-    from tick), `setBeaconMode()`, `applyWakeUpPolicy()`; `resetAccumulatedDose()`
-    really zeroes the accumulator + timestamp.
+    over `UiState {ScreenView, Menu, Submenu}` × `Screen {Main, Accumulated}`, plus a
+    modal alarm state (`AlarmState {Idle, Ringing, Snoozing}` × `AlarmKind {Level,
+    Accumulated}`) that overrides every screen. Settings: SoundMode, µSv/h vs mR/h,
+    static/dynamic observe, display on/off (long-press Switch; any button wakes),
+    wake / level-alarm / accumulated-alarm thresholds, snooze modes, auto display-off
+    timer. Menus are data-driven (`TOP_MENU` / `INDICATION_MENU`, .cpp anonymous
+    namespace). `accumulateDose()` integrates the observed rate over real elapsed
+    time; `resetAccumulatedDose()` zeroes dose + timestamp and re-arms alarms/wake.
+    Only `setBeaconMode()` is still mocked (radio TODO).
+  - Alarm/wake engine (2026-12-14): wake — accumulated ≥ "Пробужд" threshold → display
+    on + three 1 s beeps (latched; re-arms on reset/threshold change). Level alarm —
+    observed rate ≥ "Трев. ур." → ТРЕВОГА screen ("текущий уровень" + value +
+    "< отложить: … >") + 1 s beep / 1 s silence, auto-stop after 60 s, then snooze
+    (default 5 м; Up/Down/Select cycle off/5м/1ч/6ч/12ч; "off" suppresses until the
+    threshold changes). Accumulated alarm — dose ≥ "Сигнал" → same ring; on stop the
+    threshold advances to the next preset ("далее", default; wraps) or off. Auto
+    display-off ("Автооткл": 1м/5м/30м/1ч/никогда, default 1м) after button
+    inactivity, paused while ringing. main.cpp skips WFE while `isTimingCritical()`
+    so beep timing stays accurate.
+    Alarms and wake are deferred while the user is actively in a menu (display
+    on) — they fire after the menu exit, which saves the settings first. While
+    ringing the alarm is modal: Up/Down cycle the snooze/off selection, Select
+    applies it right away (off → stop; snooze → stop + schedule resume;
+    "далее" → raise the threshold + stop), Switch resets the selections to the
+    defaults and applies; the 60 s ring timeout applies the selection if nothing
+    is pressed. While snoozing the device shows the normal screens and behaves
+    normally — the state machine keeps running, and the alarm screen returns if
+    the condition still holds when the snooze expires.
+  - Settings persistence (2026-12-14): menu-tunable values (units, sound, light,
+    observe, beacon, wake/level/alarm presets, auto-off) are written to LittleFS
+    ("/echorad.cfg", magic+version guarded) **only on menu exit** ("Возврат" or
+    Switch-back) and loaded at boot. Switch (short) = "back" inside the menu
+    (submenu → top menu → exit + save). Accumulated dose lives in a separate
+    file ("/echorad.dose": dose + seconds since reset, magic+version guarded),
+    written only when the unsaved dose grows by ≥ 10 µSv (never at boot) and
+    force-saved on "Сброс дозы"; loaded at boot (alarms/wake re-evaluate
+    against the restored dose).
 - `lib/Display` (`EchoDisplay::Display`) — SSD1306 128×64 @ 0x3C. Splash 3 s at boot.
   Battery glyph + voltage, uptime (д/ч/м/с), "дин/срд" (dynamic/average) lines,
   status word by threshold: <0.3 НОРМ.ФОН, <1.0 НОРМ+ФОН, <3.0 ПОВЫШЕН,
   <10.0 ВЫСОКИЙ, <100.0 ОПАСНОСТЬ, else АВАРИЯ (µSv/h). Right icon column.
   `repaint()` dispatches on UiState: main screen / accumulated-dose screen (mock:
   "НАКОПЛЕНО" + dose + "с сброса") / top menu (no title; 10 px pitch = 2 px gap,
-  8 px top margin, cursor-follow scroll showing 6 of 8 rows (6th partially
+  8 px top margin, cursor-follow scroll showing 6 of 10 rows (6th partially
   visible on purpose — scroll hint) / Indication
   submenu (16 px rows with sound/light icons). Icon column: sound, light, units,
   observe-mode icon (image_mode_stat/dyn — its pre-redesign slot).
@@ -110,10 +140,10 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
   explicitly ("Пробужд: 100 мкЗв" / "Сигнал: 1 мЗв" — digit-font value + main-font
   unit, same technique as the radiation lines). Alarm presets: [нет, 0.44, 1, 10,
   100, 1000] µSv — 0.44 ≈ 50 µR/h = slightly above background = lowest alarm
-  level; ≥1000 prints as мЗв. Wake presets unchanged: [нет, 0.3, 1, 3, 10, 100].
-  Alarm intensity 1–3 removed. Accumulated dose / Bluetooth / wake-up / alarm are
-  mocked (see mock seams above). The 4th icon-column slot shows the observe-mode
-  icon again (image_mode_stat/dyn, as before the redesign).
+  level; ≥1000 prints as мЗв. Level-alarm presets: [нет, 0.5, 1, 3, 10, 100] µSv/h.
+  Wake presets: [нет, 0.3, 1, 3, 10, 100] µSv. The 4th icon-column slot shows the
+  observe-mode icon again (image_mode_stat/dyn, as before the redesign). Only the
+  Bluetooth beacon remains mocked.
 - Unused code (audited 2026-12-14): `RED_LED` (main.cpp), `loops`/`frame` counters
   (write-only), `BatteryChargingCallback` typedef, `Display::clear/print/printNumber`
   (never called), `Display::isUsbConnected` (declared, never defined or called),

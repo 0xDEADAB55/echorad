@@ -133,7 +133,12 @@ void loop()
   }
   display.update();
   controller.tick();
-  sleepUntilInterrupt();
+  // Deep-sleep only when no time-critical audio is scheduled (alarm/wake
+  // beeps need millisecond-accurate tick() calls).
+  if (!controller.isTimingCritical())
+  {
+    sleepUntilInterrupt();
+  }
 }
 
 void sleepUntilInterrupt()

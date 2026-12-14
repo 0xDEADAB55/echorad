@@ -73,10 +73,27 @@ namespace EchoController
         Beacon,     // Toggle Bluetooth beacon (mock)
         Wake,       // Cycle wake-up dose presets (mock)
         Alarm,      // Cycle alarm dose presets (mock)
+        LevelAlarm, // Cycle current-level alarm presets (µSv/h)
+        AutoOff,    // Cycle auto display-off timer
+        FactoryReset, // Action: wipe both persisted files, restore defaults
         Return,     // Action: return to default screen
         Sound,      // Submenu: cycle sound mode
         Light,      // Submenu: toggle light
         MenuBack    // Submenu: back to top menu
+    };
+
+    enum class AlarmKind : uint8_t
+    {
+        None,
+        Level,      // Current dose rate exceeded its threshold
+        Accumulated // Accumulated dose exceeded its threshold
+    };
+
+    enum class AlarmState : uint8_t
+    {
+        Idle,
+        Ringing, // Beeping (1 s on / 1 s off), auto-stops after 1 minute
+        Snoozing // Waiting before re-checking the level-alarm condition
     };
 
     struct MenuItemDef
@@ -114,13 +131,24 @@ namespace EchoController
         float getWakeThresholdSv() const; // 0 = "нет" (no wake-up)
         float getAlarmThresholdSv() const; // 0 = "нет" (no alarm)
 
+        // --- Alarm / wake state (read by Display) ---
+        AlarmState getAlarmState() const;
+        AlarmKind getAlarmKind() const;
+        float getObservedLevelSv() const;       // static/dynamic per the observe setting
+        float getLevelAlarmThresholdSv() const; // 0 = "нет" (no level alarm)
+        uint32_t getLevelSnoozeSeconds() const; // 0 = off; else snooze delay
+        uint8_t getAccAlarmOffMode() const;     // 0 = off, 1 = next dose value
+        uint32_t getAutoOffSeconds() const;     // 0 = never
+        // True while time-critical audio is scheduled (alarm/wake beeps);
+        // main.cpp must not deep-sleep then.
+        bool isTimingCritical() const;
+
         // --- Accumulated dose (mock seams; implement bodies later) ---
         float getAccumulatedDoseSv() const;
         uint32_t getAccumulatedSinceSeconds() const;
-        void accumulateDose(float deltaHours); // Called from tick(); stub for now
+        void accumulateDose(float deltaHours); // Integrates observed rate × elapsed time
         void resetAccumulatedDose();           // Really zeroes the accumulator
         void setBeaconMode(bool enabled);      // Stores flag; radio TODO
-        void applyWakeUpPolicy();              // No-op stub (wake/alarm logic TODO)
 
         // Returns whether the UI changed between two consecutive calls to needUpdateUI() (i.e. whether the display needs to be updated)
         bool needUpdateUI();
@@ -155,6 +183,16 @@ namespace EchoController
         static constexpr double ADC_SCALE_FACTOR = 2.4;
         static constexpr double ADC_FULL_SCALE = 4095.0; // 12-bit converter
         static constexpr double ADC_RANGE_VOLTS = 5.0;
+
+        // Alarm / wake audio + timing.
+        static constexpr uint32_t ALARM_RING_MS = 60000;  // Ring auto-stop
+        static constexpr uint32_t ALARM_BEEP_MS = 1000;   // Alarm beep length
+        static constexpr uint32_t ALARM_GAP_MS = 1000;    // Alarm silence gap
+        static constexpr uint32_t WAKE_BEEP_MS = 1000;    // Wake beep length
+        static constexpr uint32_t WAKE_BEEP_GAP_MS = 500; // Wake beep gap
+        static constexpr uint8_t WAKE_BEEP_COUNT = 1;     // Wake beeps total
+        static constexpr uint8_t SNOOZE_MODE_COUNT = 3;   // off/5m/1h/6h/12h
+        static constexpr uint8_t ACC_ALARM_MODE_COUNT = 3; // off/next value
 
         float dynamicRadiationLevel = 0;   // Micro Sieverts per hour (µSv/h)
         float staticRadiationLevel = 0;    // Micro Sieverts per hour (µSv/h)
@@ -193,6 +231,24 @@ namespace EchoController
         bool beaconEnabled = false;
         uint8_t wakePresetIndex = 0; // Index into WAKE_PRESETS (0 = off)
         uint8_t alarmPresetIndex = 0; // Index into ALARM_PRESETS (0 = off)
+        uint8_t levelPresetIndex = 0; // Index into LEVEL_ALARM_PRESETS (0 = off)
+        uint8_t autoOffIndex = 0;     // Index into AUTO_OFF_SECONDS (0 = 1 m)
+
+        // Alarm state machine
+        AlarmState alarmState = AlarmState::Idle;
+        AlarmKind alarmKind = AlarmKind::None;
+        uint32_t ringStartMs = 0;
+        uint32_t nextBeepAtMs = 0;
+        uint32_t snoozeUntilMs = 0;
+        uint8_t levelSnoozeIndex = 1; // Default: snooze 5 m
+        uint8_t accAlarmIndex = 1;    // Default: next dose value
+        bool levelAlarmOff = false;   // "off" selected for the level alarm
+        bool accAlarmOff = false;     // "off" selected for the accumulated alarm
+        bool wakeLatch = false;       // Wake already fired for the current threshold
+        uint8_t wakeBeepsRemaining = 0;
+        uint32_t nextWakeBeepAtMs = 0;
+        uint32_t lastActivityMs = 0; // For the auto display-off timer
+        float doseSavedSv = 0;       // Accumulated dose at last save/load (delta base)
 
         // Accumulated dose (mock)
         float accumulatedDoseSv = 0;
@@ -203,6 +259,30 @@ namespace EchoController
         void activateSubmenuItem();
         void cycleWakePreset();
         void cycleAlarmPreset();
+        void cycleLevelAlarmPreset();
+        void cycleAutoOff();
+        void bumpAccAlarmThreshold();
+        // Alarm / wake engine
+        void updateAudio(uint32_t now);
+        void checkAlarms(uint32_t now);
+        void checkAutoOff(uint32_t now);
+        void startRinging(uint32_t now, AlarmKind kind);
+        void onRingTimeout(uint32_t now);
+        void endAlarm();
+        void cycleAlarmSnooze(int dir);
+        void applyAlarmSnooze();
+        void fireWake(uint32_t now);
+        bool alarmConditionTrue() const;
+
+        // Settings persistence (LittleFS; saved only on menu exit)
+        void loadSettings();
+        void saveSettings();
+        void exitMenu();
+        void factoryReset();
+
+        // Dose persistence (separate file; delta-triggered writes)
+        void loadDose();
+        void saveDose();
 
         void addBatterySample(float sample);
         static float readBatteryVoltage();

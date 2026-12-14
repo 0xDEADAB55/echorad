@@ -99,7 +99,7 @@ namespace EchoDisplay
         // --- Accumulated dose screen ---
         static constexpr int ACCUM_X = 0;           // Left-aligned rows
         static constexpr int ACCUM_TITLE_Y = 22;    // "НАКОПЛЕНО" heading
-        static constexpr int ACCUM_VALUE_Y = 34;    // Dose value (large font)
+        static constexpr int ACCUM_VALUE_Y = 40;    // Dose value (large font)
         static constexpr int ACCUM_SINCE_Y = 52;    // "с сброса: ..." row
         static constexpr int ACCUM_WIDTH = 7;       // Dose value field width
         static constexpr int ACCUM_DECIMALS = 3;
@@ -122,6 +122,7 @@ namespace EchoDisplay
         static constexpr uint32_t SECONDS_PER_MINUTE = 60;
         static constexpr uint32_t SECONDS_PER_HOUR = 3600;
         static constexpr uint32_t SECONDS_PER_DAY = 86400;
+        static constexpr uint8_t SNOOZE_ROW_WIDTH = 16; // "< … >" snooze row: fixed total width (glyphs)
 
         uint8_t menuScrollTop = 0; // First visible top-menu row (cursor-follow scroll)
 
@@ -130,6 +131,7 @@ namespace EchoDisplay
         void renderAccumulatedScreen();
         void renderMenu();
         void renderSubmenu();
+        void renderAlarmScreen();
         void drawIconColumn();
         void drawSound();
         void drawLight();
@@ -154,6 +156,17 @@ namespace EchoDisplay
             char *out,
             size_t outSize,
             uint32_t uptimeSecconds);
+
+        static void formatDurationShort(
+            char *out,
+            size_t outSize,
+            uint32_t seconds);
+
+        static void formatFixedWidthRow(
+            char *out,
+            size_t outSize,
+            const char *label,
+            uint8_t totalWidth);
     }; // namespace Display
 
     // Images

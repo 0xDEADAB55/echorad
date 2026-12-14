@@ -59,6 +59,15 @@ namespace EchoDisplay
         turnOn();
         display.clearDisplay();
 
+        // Only while Ringing is the alarm modal; while Snoozing the device shows
+        // its normal screens (the state machine keeps running in the background).
+        if (controller->getAlarmState() == EchoController::AlarmState::Ringing)
+        {
+            renderAlarmScreen(); // The alarm is modal: overrides screens/menu
+            display.display();
+            return;
+        }
+
         switch (controller->getUiState())
         {
         case EchoController::UiState::Menu:
@@ -117,6 +126,132 @@ namespace EchoDisplay
         display.print(sinceStr);
     }
 
+    void Display::renderAlarmScreen()
+    {
+        const bool isLevel = controller->getAlarmKind() == EchoController::AlarmKind::Level;
+
+        display.setCursor(0, 16);
+        display.setFont(LARGE_FONT);
+        display.println("ТРЕВОГА");
+
+        display.setCursor(0, 26);
+        display.setFont(MAIN_FONT);
+        display.println(isLevel ? "текущий уровень" : "накоплено >");
+
+        // Value: level = observed rate (µSv/h); accumulated = dose
+        // (adaptive мкЗв / мЗв, same rule as the alarm menu row).
+        char valueStr[STR_BUF];
+        display.setCursor(0, 45);
+        display.setFont(LARGE_FONT);
+        if (isLevel)
+        {
+            formatFloat(valueStr, sizeof(valueStr), controller->getObservedLevelSv(),
+                        RATE_WIDTH_SV, RATE_DECIMALS_SV);
+            display.print(valueStr);
+            display.setFont(MAIN_FONT);
+            display.println(" мкЗв/ч");
+        }
+        else
+        {
+            const float dose = controller->getAccumulatedDoseSv();
+            if (dose >= MSIV_SCALE)
+                snprintf(valueStr, sizeof(valueStr), "%ld", (long)(dose / MSIV_SCALE));
+            else
+                formatFloat(valueStr, sizeof(valueStr), dose, ACCUM_WIDTH, ACCUM_DECIMALS);
+            display.print(valueStr);
+            display.setFont(MAIN_FONT);
+            display.println(dose >= MSIV_SCALE ? " мЗв" : " мкЗв");
+        }
+
+        // Snooze/off mode row: the label is built in a char array and printed
+        // between "<" and ">" inside a fixed glyph width, so cycling the options
+        // never shifts the row.
+        char snoozeStr[32]; // 16 glyphs + UTF-8 Cyrillic headroom + NUL
+        if (isLevel)
+        {
+            char label[32];
+            const uint32_t sec = controller->getLevelSnoozeSeconds();
+            if (sec == 0)
+                snprintf(label, sizeof(label), "отл: выкл");
+            else
+            {
+                char dur[8];
+                formatDurationShort(dur, sizeof(dur), sec);
+                snprintf(label, sizeof(label), "отл: %s", dur);
+            }
+            formatFixedWidthRow(snoozeStr, sizeof(snoozeStr), label, SNOOZE_ROW_WIDTH);
+        }
+        else
+        {
+            const char *label = controller->getAccAlarmOffMode() == 0 ? "выкл" : "далее";
+            formatFixedWidthRow(snoozeStr, sizeof(snoozeStr), label, SNOOZE_ROW_WIDTH);
+        }
+        display.setCursor(0, 60);
+        display.setFont(MAIN_FONT);
+        display.println(snoozeStr);
+    }
+
+    void Display::formatDurationShort(char *out, size_t outSize, uint32_t seconds)
+    {
+        // Compact Russian duration: "1м", "5м", "30м", "1ч", "6ч", "12ч", "1д".
+        if (seconds >= SECONDS_PER_DAY && seconds % SECONDS_PER_DAY == 0)
+            snprintf(out, outSize, "%luд", (unsigned long)(seconds / SECONDS_PER_DAY));
+        else if (seconds >= SECONDS_PER_HOUR && seconds % SECONDS_PER_HOUR == 0)
+            snprintf(out, outSize, "%luч", (unsigned long)(seconds / SECONDS_PER_HOUR));
+        else if (seconds >= SECONDS_PER_MINUTE && seconds % SECONDS_PER_MINUTE == 0)
+            snprintf(out, outSize, "%luм", (unsigned long)(seconds / SECONDS_PER_MINUTE));
+        else
+            snprintf(out, outSize, "%lus", (unsigned long)seconds);
+    }
+
+    // Number of UTF-8 glyphs (code points); continuation bytes don't count.
+    static uint8_t utf8GlyphCount(const char *s)
+    {
+        uint8_t n = 0;
+        for (; *s != '\0'; ++s)
+        {
+            if (((uint8_t)*s & 0xC0) != 0x80)
+                ++n;
+        }
+        return n;
+    }
+
+    void Display::formatFixedWidthRow(char *out, size_t outSize, const char *label, uint8_t totalWidth)
+    {
+        // "< label >" centred inside a fixed glyph width, so cycling options
+        // never shifts the row. A label that doesn't fit is printed as-is
+        // ("<label>", no padding). The output is always NUL-terminated and never
+        // writes past outSize.
+        if (outSize < 2)
+        {
+            if (outSize > 0)
+                out[0] = '\0';
+            return;
+        }
+        const int inner = (int)totalWidth - 2; // room between < and >
+        const int len = utf8GlyphCount(label);
+        size_t pos = 0;
+        out[pos++] = '<';
+        int left = 0;
+        if (len < inner)
+        {
+            left = (inner - len + 1) / 2; // extra space goes on the left
+            for (int i = 0; i < left && pos + 1 < outSize; i++)
+                out[pos++] = ' ';
+        }
+        for (const char *p = label; *p != '\0' && pos + 1 < outSize; p++)
+            out[pos++] = *p;
+        if (len < inner)
+        {
+            const int right = inner - len - left;
+            for (int i = 0; i < right && pos + 1 < outSize; i++)
+                out[pos++] = ' ';
+        }
+        if (pos + 1 < outSize)
+            out[pos++] = '>';
+        out[pos] = '\0'; // pos <= outSize - 1: the guards above leave room
+    }
+
     void Display::renderMenu()
     {
         const uint8_t count = controller->getMenuCount();
@@ -143,16 +278,29 @@ namespace EchoDisplay
 
             const auto kind = controller->getMenuKind(i);
             if (kind == EchoController::MenuItemKind::Wake ||
-                kind == EchoController::MenuItemKind::Alarm)
+                kind == EchoController::MenuItemKind::Alarm ||
+                kind == EchoController::MenuItemKind::LevelAlarm)
             {
-                // Wake/alarm dose: same print technique as the radiation lines —
-                // title + value in digit font + explicit unit in main font.
-                // Stored in µSv; values ≥ 1 mSv print as мЗв (only the alarm
-                // set reaches that far).
+                // Wake/alarm/level-threshold: same print technique as the
+                // radiation lines — title + value in digit font + explicit
+                // unit in main font. Dose values are µSv (≥ 1 mSv prints as
+                // мЗв); the level threshold is a rate (µSv/h).
                 display.print(controller->getMenuTitle(i));
-                const float sv = (kind == EchoController::MenuItemKind::Wake)
-                                     ? controller->getWakeThresholdSv()
-                                     : controller->getAlarmThresholdSv();
+                float sv;
+                const char *rateUnit = " мкЗв";
+                bool adaptive = false;
+                if (kind == EchoController::MenuItemKind::Wake)
+                    sv = controller->getWakeThresholdSv();
+                else if (kind == EchoController::MenuItemKind::Alarm)
+                {
+                    sv = controller->getAlarmThresholdSv();
+                    adaptive = true;
+                }
+                else
+                {
+                    sv = controller->getLevelAlarmThresholdSv();
+                    rateUnit = " мкЗв/ч";
+                }
                 if (sv <= 0.0f)
                 {
                     display.print("нет");
@@ -161,7 +309,7 @@ namespace EchoDisplay
                 {
                     char value[MENU_VALUE_BUF];
                     const char *unit;
-                    if (sv >= MSIV_SCALE)
+                    if (adaptive && sv >= MSIV_SCALE)
                     {
                         snprintf(value, sizeof(value), "%ld", (long)(sv / MSIV_SCALE));
                         unit = " мЗв";
@@ -169,12 +317,12 @@ namespace EchoDisplay
                     else if (sv >= MENU_WHOLE_UNIT)
                     {
                         snprintf(value, sizeof(value), "%ld", (long)sv);
-                        unit = " мкЗв";
+                        unit = rateUnit;
                     }
                     else
                     {
                         formatFloat(value, sizeof(value), sv, MENU_VALUE_WIDTH, MENU_VALUE_DECIMALS); // "0.3", "0.4"
-                        unit = " мкЗв";
+                        unit = rateUnit;
                     }
                     display.setFont(DIGIT_FONT);
                     display.print(value);
@@ -230,9 +378,24 @@ namespace EchoDisplay
             snprintf(buf, bufSize, "%s%s", title,
                      controller->getBeaconEnabled() ? "вкл" : "выкл");
             break;
-        // Note: MenuItemKind::Wake and ::Alarm have no string labels —
-        // renderMenu() draws them with mixed fonts (title + digit-font value +
-        // explicit мкЗв/мЗв unit).
+        // Note: MenuItemKind::Wake, ::Alarm and ::LevelAlarm have no string
+        // labels — renderMenu() draws them with mixed fonts (title + digit-font
+        // value + explicit unit).
+        case EchoController::MenuItemKind::AutoOff:
+        {
+            const uint32_t sec = controller->getAutoOffSeconds();
+            if (sec == 0)
+            {
+                snprintf(buf, bufSize, "%s%s", title, "никогда");
+            }
+            else
+            {
+                char dur[8];
+                formatDurationShort(dur, sizeof(dur), sec);
+                snprintf(buf, bufSize, "%s%s", title, dur);
+            }
+            break;
+        }
         case EchoController::MenuItemKind::Sound:
         {
             const char *modeName;
