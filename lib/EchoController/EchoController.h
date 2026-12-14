@@ -38,6 +38,53 @@ namespace EchoController
         _Count
     };
 
+    // Logical button ids (physical buttons were repurposed in the UI redesign):
+    //   K1 (was "sound")  -> Up
+    //   K2 (was "light")  -> Down
+    //   K3 (was "units")  -> Select (menu / cycle value / confirm)
+    //   K4 (was "mode")   -> Switch (screen switch; long press = display on/off)
+    enum class ButtonId : uint8_t
+    {
+        Up,
+        Down,
+        Select,
+        Switch
+    };
+
+    enum class Screen : uint8_t
+    {
+        Main,       // Default radiation screen
+        Accumulated // Accumulated dose screen (mock)
+    };
+
+    enum class UiState : uint8_t
+    {
+        ScreenView, // Main or Accumulated screen
+        Menu,       // Top-level menu
+        Submenu     // Submenu (currently only "Indication")
+    };
+
+    enum class MenuItemKind : uint8_t
+    {
+        Units,      // Toggle µSv/h <-> µR/h
+        Indication, // Open submenu (sound + light)
+        Observe,    // Toggle dynamic <-> static observation
+        ResetDose,  // Action: reset accumulated dose
+        Beacon,     // Toggle Bluetooth beacon (mock)
+        Wake,       // Cycle wake-up dose presets (mock)
+        Alarm,      // Cycle alarm intensity 1..3 (mock)
+        Return,     // Action: return to default screen
+        Sound,      // Submenu: cycle sound mode
+        Light,      // Submenu: toggle light
+        MenuBack    // Submenu: back to top menu
+    };
+
+    struct MenuItemDef
+    {
+        MenuItemKind kind;
+        const char *title; // Static label part; the renderer appends the current value
+    };
+
     class Controller
     {
     public:
@@ -48,12 +95,32 @@ namespace EchoController
         // tick when something happens
         void tick();
 
-        void onLightButtonShortPressed();
-        void onLightButtonLongPressed();
-        void onSoundButtonPressed();
-        void onUnitsButtonPressed();
-        void onModeButtonPressed();
         void onGeigerPulseReceived();
+
+        // Unified button input. Debouncing and short/long classification are
+        // done in main.cpp; this method is the UI state machine.
+        void onButton(ButtonId id, bool isLongPress);
+
+        // --- UI state (read by Display) ---
+        UiState getUiState() const;
+        Screen getScreen() const;
+        uint8_t getMenuCount() const;  // Items at the current menu level
+        uint8_t getMenuCursor() const; // Cursor at the current menu level
+        MenuItemKind getMenuKind(uint8_t index) const;
+        const char *getMenuTitle(uint8_t index) const;
+
+        // --- Mocked settings (values stored; hardware behaviour TODO) ---
+        bool getBeaconEnabled() const;
+        float getWakeThresholdSv() const; // 0 = "нет" (no wake-up)
+        uint8_t getAlarmIntensity() const; // 1..3
+
+        // --- Accumulated dose (mock seams; implement bodies later) ---
+        float getAccumulatedDoseSv() const;
+        uint32_t getAccumulatedSinceSeconds() const;
+        void accumulateDose(float deltaHours); // Called from tick(); stub for now
+        void resetAccumulatedDose();           // Really zeroes the accumulator
+        void setBeaconMode(bool enabled);      // Stores flag; radio TODO
+        void applyWakeUpPolicy();              // No-op stub (wake/alarm logic TODO)
 
         // Returns whether the UI changed between two consecutive calls to needUpdateUI() (i.e. whether the display needs to be updated)
         bool needUpdateUI();
@@ -81,6 +148,13 @@ namespace EchoController
 
         static constexpr uint32_t DISPLAY_UPDATE_PERIOD_MS = 2000;
         static constexpr uint32_t BATTERY_SAMPLE_PERIOD_MS = 10000;
+        static constexpr float MS_PER_HOUR = 3600000.0f; // Milliseconds in one hour
+
+        // VDDH recovery constants (VDDHDIV5 SAADC path; errata-212 workaround
+        // in readBatteryVoltage()).
+        static constexpr double ADC_SCALE_FACTOR = 2.4;
+        static constexpr double ADC_FULL_SCALE = 4095.0; // 12-bit converter
+        static constexpr double ADC_RANGE_VOLTS = 5.0;
 
         float dynamicRadiationLevel = 0;   // Micro Sieverts per hour (µSv/h)
         float staticRadiationLevel = 0;    // Micro Sieverts per hour (µSv/h)
@@ -95,13 +169,6 @@ namespace EchoController
         uint32_t lastBatterySample = 0;
         bool isBatteryCharging = false;
 
-        // Buttons and debounce
-        static constexpr uint32_t DEBOUNCE_MS = 200;
-        uint32_t lastSoundPress = 0;
-        uint32_t lastLightPress = 0;
-        uint32_t lastUnitsPress = 0;
-        uint32_t lastModePress = 0;
-
         // Geiger impulse processing
         bool isGeigerPulseReceived = false;
         uint32_t geigerPulseReceivedAtTick = 0;
@@ -115,6 +182,27 @@ namespace EchoController
 
         uint8_t sampleIndex = 0;
         uint8_t samplesFilled = 0;
+
+        // UI navigation state
+        UiState uiState = UiState::ScreenView;
+        Screen screen = Screen::Main;
+        uint8_t menuCursor = 0;    // Top menu
+        uint8_t submenuCursor = 0; // "Indication" submenu
+
+        // Mocked settings
+        bool beaconEnabled = false;
+        uint8_t wakePresetIndex = 0; // Index into WAKE_PRESETS (0 = off)
+        uint8_t alarmIntensity = 1;  // 1..3
+
+        // Accumulated dose (mock)
+        float accumulatedDoseSv = 0;
+        uint32_t accumulatedSinceMs = 0;
+
+        const MenuItemDef *currentMenu(uint8_t *count) const;
+        void activateTopMenuItem();
+        void activateSubmenuItem();
+        void cycleWakePreset();
+        void cycleAlarmIntensity();
 
         void addBatterySample(float sample);
         static float readBatteryVoltage();

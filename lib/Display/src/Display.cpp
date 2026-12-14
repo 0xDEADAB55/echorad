@@ -58,14 +58,264 @@ namespace EchoDisplay
         }
         turnOn();
         display.clearDisplay();
+
+        switch (controller->getUiState())
+        {
+        case EchoController::UiState::Menu:
+            renderMenu();
+            break;
+        case EchoController::UiState::Submenu:
+            renderSubmenu();
+            break;
+        default:
+            if (controller->getScreen() == EchoController::Screen::Accumulated)
+                renderAccumulatedScreen();
+            else
+                renderMainScreen();
+            break;
+        }
+
+        display.display();
+    }
+
+    void Display::renderMainScreen()
+    {
         drawBatteryLevel();
         drawUptime();
         drawRadiationLevel();
+        drawIconColumn();
+    }
+
+    void Display::renderAccumulatedScreen()
+    {
+        drawBatteryLevel();
+        drawUptime();
+
+        display.setCursor(0, 22);
+        display.setFont(MAIN_FONT);
+        display.println("НАКОПЛЕНО");
+
+        // Dose value (mock: accumulator stays at 0 until implemented).
+        const bool usingSv = controller->getIsUsingMicroSieverts();
+        const float doseSv = controller->getAccumulatedDoseSv();
+        const float dose = usingSv ? doseSv : doseSv / R_TO_SV_RATIO;
+        char doseStr[16];
+        formatFloat(doseStr, sizeof(doseStr), dose, 7, 3);
+        display.setCursor(0, 40);
+        display.setFont(LARGE_FONT);
+        display.print(doseStr);
+        display.setFont(MAIN_FONT);
+        display.print(usingSv ? " мкЗв" : " мкР");
+
+        // Time since the last reset.
+        char sinceStr[16];
+        formatUptime(sinceStr, sizeof(sinceStr), controller->getAccumulatedSinceSeconds());
+        display.setCursor(0, 52);
+        display.setFont(MAIN_FONT);
+        display.print("с сброса: ");
+        display.setFont(DIGIT_FONT);
+        display.print(sinceStr);
+    }
+
+    void Display::renderMenu()
+    {
+        const uint8_t count = controller->getMenuCount();
+        const uint8_t cursor = controller->getMenuCursor();
+        const uint8_t visible = MENU_VISIBLE_ROWS;
+
+        // Cursor-follow scroll; clamped so rows are never clipped. Re-entering
+        // the menu resets the cursor to 0, which pulls the scroll back to top.
+        if (cursor < menuScrollTop)
+            menuScrollTop = cursor;
+        else if (cursor >= menuScrollTop + visible)
+            menuScrollTop = cursor - visible + 1;
+        if (count > visible && menuScrollTop > count - visible)
+            menuScrollTop = count - visible;
+
+        for (uint8_t i = menuScrollTop; i < count && i < menuScrollTop + visible; i++)
+        {
+            const int y = MENU_TOP + (i - menuScrollTop) * MENU_ROW_HEIGHT;
+
+            display.setCursor(0, y);
+            display.setFont(MAIN_FONT);
+            display.print(i == cursor ? ">" : " ");
+            display.setCursor(8, y);
+
+            if (controller->getMenuKind(i) == EchoController::MenuItemKind::Wake)
+            {
+                // Wake threshold: same print technique as the radiation lines —
+                // title + value in digit font + unit in main font. The threshold
+                // is stored in µSv, so the unit is always мкЗв (never converted).
+                display.print(controller->getMenuTitle(i));
+                const float sv = controller->getWakeThresholdSv();
+                if (sv <= 0.0f)
+                {
+                    display.print("нет");
+                }
+                else
+                {
+                    char value[8];
+                    if (sv >= 1.0f)
+                        snprintf(value, sizeof(value), "%ld", (long)sv);
+                    else
+                        formatFloat(value, sizeof(value), sv, 3, 1); // "0.3"
+                    display.setFont(DIGIT_FONT);
+                    display.print(value);
+                    display.setFont(MAIN_FONT);
+                    display.print(" мкЗв");
+                }
+            }
+            else
+            {
+                char label[32];
+                formatMenuItemLabel(label, sizeof(label), i);
+                display.print(label);
+            }
+        }
+    }
+
+    void Display::renderSubmenu()
+    {
+        const uint8_t count = controller->getMenuCount();
+        const uint8_t cursor = controller->getMenuCursor();
+
+        for (uint8_t i = 0; i < count; i++)
+        {
+            const int y = SUBMENU_TOP + i * SUBMENU_ROW_HEIGHT;
+            char label[32];
+            formatMenuItemLabel(label, sizeof(label), i);
+
+            display.setFont(MAIN_FONT);
+            display.setCursor(0, y);
+            display.print(i == cursor ? ">" : " ");
+            display.setCursor(8, y);
+            display.print(label);
+
+            drawSubmenuRowIcon(y, controller->getMenuKind(i));
+        }
+    }
+
+    void Display::formatMenuItemLabel(char *buf, size_t bufSize, uint8_t index)
+    {
+        const char *title = controller->getMenuTitle(index);
+
+        switch (controller->getMenuKind(index))
+        {
+        case EchoController::MenuItemKind::Units:
+            snprintf(buf, bufSize, "%s%s", title,
+                     controller->getIsUsingMicroSieverts() ? "мкЗв/ч" : "мкР/ч");
+            break;
+        case EchoController::MenuItemKind::Observe:
+            snprintf(buf, bufSize, "%s%s", title,
+                     controller->getIsModeObserveStatic() ? "стат" : "динам");
+            break;
+        case EchoController::MenuItemKind::Beacon:
+            snprintf(buf, bufSize, "%s%s", title,
+                     controller->getBeaconEnabled() ? "вкл" : "выкл");
+            break;
+        case EchoController::MenuItemKind::Wake:
+        {
+            const float sv = controller->getWakeThresholdSv();
+            if (sv <= 0.0f)
+            {
+                snprintf(buf, bufSize, "%s%s", title, "нет");
+            }
+            else
+            {
+                char value[8];
+                formatFloat(value, sizeof(value), sv, 4, 1);
+                snprintf(buf, bufSize, "%s%s", title, value);
+            }
+            break;
+        }
+        case EchoController::MenuItemKind::Alarm:
+            snprintf(buf, bufSize, "%s%u", title, controller->getAlarmIntensity());
+            break;
+        case EchoController::MenuItemKind::Sound:
+        {
+            const char *modeName;
+            switch (controller->GetSoundMode())
+            {
+            case EchoController::SoundMode::NoSound:
+                modeName = "нет";
+                break;
+            case EchoController::SoundMode::Beep:
+                modeName = "гудок";
+                break;
+            case EchoController::SoundMode::Click:
+                modeName = "щелчок";
+                break;
+            default:
+                modeName = "?";
+                break;
+            }
+            snprintf(buf, bufSize, "%s%s", title, modeName);
+            break;
+        }
+        case EchoController::MenuItemKind::Light:
+            snprintf(buf, bufSize, "%s%s", title,
+                     controller->getIsLightOn() ? "вкл" : "выкл");
+            break;
+        default:
+            snprintf(buf, bufSize, "%s", title);
+            break;
+        }
+    }
+
+    void Display::drawSubmenuRowIcon(int y, EchoController::MenuItemKind kind)
+    {
+        switch (kind)
+        {
+        case EchoController::MenuItemKind::Sound:
+            switch (controller->GetSoundMode())
+            {
+            case EchoController::SoundMode::NoSound:
+                display.drawBitmap(106, y, image_volume_no_sound_bits, 18, 16, 1);
+                break;
+            case EchoController::SoundMode::Beep:
+                display.drawBitmap(110, y, image_volume_sound_bits, 14, 15, 1);
+                break;
+            case EchoController::SoundMode::Click:
+                display.drawBitmap(111, y, image_volume_click_bits, 13, 15, 1);
+                break;
+            default:
+                break;
+            }
+            break;
+        case EchoController::MenuItemKind::Light:
+            if (controller->getIsLightOn())
+            {
+                display.drawBitmap(108, y, image_light_bits, 16, 16, 1);
+            }
+            else
+            {
+                display.drawBitmap(112, y + 1, image_no_ligth_bits, 8, 14, 1);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    void Display::drawIconColumn()
+    {
         drawSound();
         drawLight();
         drawUnits();
-        drawMode();
-        display.display();
+        drawScreenIndicator();
+    }
+
+    void Display::drawScreenIndicator()
+    {
+        // Placeholder: unit bitmaps until dedicated screen icons are made.
+        if (controller->getScreen() == EchoController::Screen::Accumulated)
+        {
+            display.drawBitmap(112, 47, image_no_unit_bits, 15, 15, 1);
+        }
+        else
+        {
+            display.drawBitmap(112, 47, image_unit_bits, 15, 15, 1);
+        }
     }
 
     void Display::drawBatteryLevel()
@@ -229,21 +479,6 @@ namespace EchoDisplay
         {
             // mkR/H units
             display.drawBitmap(112, 32, image_no_unit_bits, 15, 15, 1);
-        }
-    }
-
-    void Display::drawMode()
-    {
-        // Placeholder for drawing Bluetooth icon
-        if (controller->getIsModeObserveStatic())
-        {
-            // static mode
-            display.drawBitmap(112, 47, image_mode_stat_bits, 15, 15, 1);
-        }
-        else
-        {
-            // dynamic mode
-            display.drawBitmap(112, 47, image_mode_dyn_bits, 15, 15, 1);
         }
     }
 

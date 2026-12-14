@@ -18,7 +18,7 @@ namespace EchoDisplay
     class Display
     {
     public:
-        explicit Display(TwoWire *twi, EchoController::Controller *controller) : display(128, 64, twi, -1),
+        explicit Display(TwoWire *twi, EchoController::Controller *controller) : display(SCREEN_WIDTH, SCREEN_HEIGHT, twi, -1),
                                                                                  controller(controller) {};
 
         void init();
@@ -34,11 +34,107 @@ namespace EchoDisplay
         EchoController::Controller *controller{0};
         uint32_t frame = 0;
 
+        // ================= UI layout constants (pixels) =================
+        // Edit these to tweak the UI; the renderers derive everything else
+        // from them. Groups: panel, fonts, menus, screens, icons, formatting.
+
+        static constexpr int SCREEN_WIDTH = 128;            // SSD1306 panel width
+        static constexpr int SCREEN_HEIGHT = 64;            // SSD1306 panel height
+        static constexpr uint8_t OLED_I2C_ADDRESS = 0x3C;   // Panel I2C address
+        static constexpr uint32_t SPLASH_SHOW_MS = 3000;    // Splash duration at boot
+
+        // Glyph cell height of MAIN_FONT / DIGIT_FONT (6 pt fonts).
+        static constexpr int TEXT_HEIGHT = 8;
+
+        // --- Top menu (scrollable list) ---
+        static constexpr int MENU_TOP = 8;                  // Empty pixels above the first row
+        static constexpr int MENU_ROW_GAP = 2;              // Empty pixels between two rows
+        static constexpr int MENU_ROW_HEIGHT = TEXT_HEIGHT + MENU_ROW_GAP; // Row pitch
+        static constexpr int MENU_CURSOR_X = 0;             // Cursor ">" column
+        static constexpr int MENU_LABEL_X = 8;              // Label column (after the cursor)
+        static constexpr int MENU_LABEL_BUF = 32;           // Label string buffer (bytes)
+        // Rows that fit fully between MENU_TOP and the bottom edge:
+        // (64 - 8 top - 8 text) / 10 + 1 = 5
+        static constexpr int MENU_VISIBLE_ROWS =
+            (SCREEN_HEIGHT - MENU_TOP - TEXT_HEIGHT) / MENU_ROW_HEIGHT + 2;
+
+        // --- Submenu ("Indication"): taller rows leave room for 15-16 px icons ---
+        static constexpr int SUBMENU_TOP = 8;
+        static constexpr int SUBMENU_ROW_HEIGHT = 16;
+
+        // --- Main screen rows ---
+        static constexpr int BATTERY_X = 0;                 // Battery glyph + voltage
+        static constexpr int BATTERY_Y = 10;
+        static constexpr uint8_t BATTERY_VOLT_DECIMALS = 2; // Voltage decimals shown
+        static constexpr int CHARGING_ICON_X = 17;          // Charging bolt beside battery
+        static constexpr int CHARGING_ICON_Y = 2;
+        static constexpr int UPTIME_X = 58;                 // Uptime (top, right of battery)
+        static constexpr int UPTIME_Y = 10;
+        static constexpr int RADIATION_X = 0;               // "дин/срд" dose-rate lines
+        static constexpr int RADIATION_Y = 20;
+        static constexpr int STATUS_X = 0;                  // Large status word
+        static constexpr int STATUS_Y = 55;
+        static constexpr int STR_BUF = 16;                  // Formatted-number string buffers
+
+        // Dose-rate value formatting: field width / decimals per unit view.
+        static constexpr int RATE_WIDTH_SV = 6;
+        static constexpr int RATE_DECIMALS_SV = 3;
+        static constexpr int RATE_WIDTH_R = 7;
+        static constexpr int RATE_DECIMALS_R = 1;
+
+        // Radiation status thresholds (µSv/h): the word shown at each bound.
+        static constexpr float STATUS_T_NORM_BACKGROUND = 0.3f; // below → "НОРМ.ФОН"
+        static constexpr float STATUS_T_NORM_PLUS = 1.0f;       // below → "НОРМ+ФОН"
+        static constexpr float STATUS_T_ELEVATED = 3.0f;        // below → "ПОВЫШЕН"
+        static constexpr float STATUS_T_HIGH = 10.0f;           // below → "ВЫСОКИЙ"
+        static constexpr float STATUS_T_DANGER = 100.0f;        // below → "ОПАСНОСТЬ", else "АВАРИЯ"
+
+        // Battery percentage → bat6 glyph level thresholds.
+        static constexpr uint8_t BAT_LEVEL_1_PCT = 20; // glyph '1'
+        static constexpr uint8_t BAT_LEVEL_2_PCT = 30; // glyph '2'
+        static constexpr uint8_t BAT_LEVEL_3_PCT = 60; // glyph '3'
+        static constexpr uint8_t BAT_LEVEL_4_PCT = 80; // glyph '4'
+
+        // --- Accumulated dose screen ---
+        static constexpr int ACCUM_X = 0;           // Left-aligned rows
+        static constexpr int ACCUM_TITLE_Y = 22;    // "НАКОПЛЕНО" heading
+        static constexpr int ACCUM_VALUE_Y = 34;    // Dose value (large font)
+        static constexpr int ACCUM_SINCE_Y = 52;    // "с сброса: ..." row
+        static constexpr int ACCUM_WIDTH = 7;       // Dose value field width
+        static constexpr int ACCUM_DECIMALS = 3;
+
+        // --- Right icon column (sound / light / units / screen indicator) ---
+        static constexpr int ICON_COL_X = 112; // Base x of the column
+        static constexpr int ICON_SOUND_Y = 1;
+        static constexpr int ICON_LIGHT_Y = 16;
+        static constexpr int ICON_UNITS_Y = 32;
+        static constexpr int ICON_SCREEN_Y = 47;
+
+        // --- Wake threshold value (menu row) ---
+        static constexpr int WAKE_VALUE_BUF = 8;       // Value string buffer
+        static constexpr int WAKE_VALUE_WIDTH = 3;     // formatFloat field width
+        static constexpr int WAKE_VALUE_DECIMALS = 1;  // Decimals for sub-1 values
+        static constexpr float WAKE_WHOLE_UNIT = 1.0f; // ≥ this → print as integer
+
+        // --- Time formatting ---
+        static constexpr uint32_t SECONDS_PER_MINUTE = 60;
+        static constexpr uint32_t SECONDS_PER_HOUR = 3600;
+        static constexpr uint32_t SECONDS_PER_DAY = 86400;
+
+        uint8_t menuScrollTop = 0; // First visible top-menu row (cursor-follow scroll)
+
         void repaint();
+        void renderMainScreen();
+        void renderAccumulatedScreen();
+        void renderMenu();
+        void renderSubmenu();
+        void drawIconColumn();
         void drawSound();
         void drawLight();
         void drawUnits();
-        void drawMode();
+        void drawScreenIndicator();
+        void formatMenuItemLabel(char *buf, size_t bufSize, uint8_t index);
+        void drawSubmenuRowIcon(int y, EchoController::MenuItemKind kind);
         void drawBatteryLevel();
         void drawRadiationLevel();
         void drawSplash();

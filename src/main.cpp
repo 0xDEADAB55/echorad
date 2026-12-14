@@ -20,22 +20,46 @@ static constexpr uint8_t PIN_K2 = PIN_011; // Light button
 static constexpr uint8_t PIN_K3 = PIN_100; // Unit button
 static constexpr uint8_t PIN_K4 = PIN_024; // Mode button
 
-constexpr uint32_t DEBOUNCE_MS = 50;
-constexpr uint32_t LONG_PRESS_MS = 700;
-
-volatile bool lightButtonEdgeFlag = false;
-
-struct LightButtonState
+// --- Button input layer -----------------------------------------------------
+// All four button ISRs only set a flag; the loop debounces, classifies
+// short/long press and dispatches to the controller.
+struct ButtonState
 {
-  bool stablePressed = false;
+  uint8_t pin;
+  volatile bool edgeFlag; // Set from ISR
 
-  uint32_t lastRawChangeMs = 0;
-  uint32_t pressedAtMs = 0;
+  // Loop-owned debounce/timing state
+  bool pendingCheck;
+  bool stablePressed;
+  uint32_t lastRawChangeMs;
+  uint32_t pressedAtMs;
+  bool longPressFired;
 
-  bool longPressFired = false;
+  explicit ButtonState(uint8_t buttonPin)
+      : pin(buttonPin), edgeFlag(false), pendingCheck(false), stablePressed(false),
+        lastRawChangeMs(0), pressedAtMs(0), longPressFired(false)
+  {
+  }
 };
 
-LightButtonState lightButton;
+ButtonState buttonStates[4] = {
+    ButtonState(PIN_K1),
+    ButtonState(PIN_K2),
+    ButtonState(PIN_K3),
+    ButtonState(PIN_K4),
+};
+
+// Array index -> logical button (UI redesign mapping)
+const EchoController::ButtonId buttonIds[4] = {
+    EchoController::ButtonId::Up,     // K1 (was sound)
+    EchoController::ButtonId::Down,   // K2 (was light)
+    EchoController::ButtonId::Select, // K3 (was units)
+    EchoController::ButtonId::Switch, // K4 (was mode)
+};
+
+constexpr uint32_t DEBOUNCE_MS = 50;
+constexpr uint32_t LONG_PRESS_MS = 700;
+constexpr uint32_t BLINK_DURATION_MS = 50; // Indicator LED on-time per Geiger pulse
 
 static uint32_t blinkOffAt = 0;
 volatile uint32_t impulseReceived = false;
@@ -46,9 +70,8 @@ void buzz(uint32_t freq, uint32_t durationMs);
 void blink();
 void blinkOff();
 void onGeigerImpulse();
-void onLightButtonEdge();
 void sleepUntilInterrupt();
-void updateLightButton();
+void updateButton(uint8_t index);
 
 CG_RadSens radSens(RS_DEFAULT_I2C_ADDRESS);
 EchoController::Controller controller(&radSens, buzz, blink);
@@ -70,14 +93,12 @@ void setup()
   pinMode(PIN_K3, INPUT_PULLUP);
   pinMode(PIN_K4, INPUT_PULLUP);
 
-  // attach interrupts to buttons for better responsiveness (optional, can be removed if not needed)
-  attachInterrupt(PIN_K1, []()
-                  { controller.onSoundButtonPressed(); }, FALLING);
-  attachInterrupt(PIN_K2, onLightButtonEdge, CHANGE);
-  attachInterrupt(PIN_K3, []()
-                  { controller.onUnitsButtonPressed(); }, FALLING);
-  attachInterrupt(PIN_K4, []()
-                  { controller.onModeButtonPressed(); }, FALLING);
+  // Attach interrupts to buttons for better responsiveness. ISRs only raise a
+  // flag; all debouncing and dispatch happens in the loop (ISR-safe).
+  attachInterrupt(PIN_K1, []() { buttonStates[0].edgeFlag = true; }, CHANGE);
+  attachInterrupt(PIN_K2, []() { buttonStates[1].edgeFlag = true; }, CHANGE);
+  attachInterrupt(PIN_K3, []() { buttonStates[2].edgeFlag = true; }, CHANGE);
+  attachInterrupt(PIN_K4, []() { buttonStates[3].edgeFlag = true; }, CHANGE);
 
   // Setup i2c and display
   Wire.setPins(PIN_115, PIN_113); // Set the I2C pins to P1.15 (SDA) and P1.13 (SCL) for the nice!nano v2
@@ -106,7 +127,10 @@ void loop()
     controller.onGeigerPulseReceived();
     impulseReceived = false;
   }
-  updateLightButton();
+  for (uint8_t i = 0; i < 4; i++)
+  {
+    updateButton(i);
+  }
   display.update();
   controller.tick();
   sleepUntilInterrupt();
@@ -129,15 +153,10 @@ void onGeigerImpulse()
   impulseReceived = true;
 }
 
-void onLightButtonEdge()
-{
-  lightButtonEdgeFlag = true;
-}
-
 void blink()
 {
   digitalWrite(LED_INDICATOR_PIN, HIGH);
-  blinkOffAt = millis() + 50;
+  blinkOffAt = millis() + BLINK_DURATION_MS;
 }
 
 void blinkOff()
@@ -150,52 +169,55 @@ void blinkOff()
   }
 }
 
-void updateLightButton()
+void updateButton(uint8_t index)
 {
-  static bool needCheck = false;
+  ButtonState &b = buttonStates[index];
 
-  if (lightButtonEdgeFlag)
+  if (b.edgeFlag)
   {
-    lightButtonEdgeFlag = false;
-    needCheck = true;
-    lightButton.lastRawChangeMs = millis();
+    b.edgeFlag = false;
+    b.pendingCheck = true;
+    b.lastRawChangeMs = millis();
   }
 
-  if (!needCheck)
+  if (!b.pendingCheck)
     return;
 
   uint32_t now = millis();
-
-  if (now - lightButton.lastRawChangeMs < DEBOUNCE_MS)
+  if (now - b.lastRawChangeMs < DEBOUNCE_MS)
     return;
 
-  bool pressed = digitalRead(PIN_K2) == LOW;
+  bool pressed = digitalRead(b.pin) == LOW;
 
-  if (pressed != lightButton.stablePressed)
+  // Long press fires while held (fast feedback, like the old light button).
+  if (b.stablePressed && !b.longPressFired && now - b.pressedAtMs >= LONG_PRESS_MS)
   {
-    lightButton.stablePressed = pressed;
+    b.longPressFired = true;
+    controller.onButton(buttonIds[index], true);
+  }
+
+  if (pressed != b.stablePressed)
+  {
+    b.stablePressed = pressed;
 
     if (pressed)
     {
-      lightButton.pressedAtMs = now;
-      lightButton.longPressFired = false;
+      b.pressedAtMs = now;
+      b.longPressFired = false;
     }
     else
     {
-      if (!lightButton.longPressFired)
+      if (!b.longPressFired)
       {
-        controller.onLightButtonShortPressed();
+        controller.onButton(buttonIds[index], false);
       }
 
-      needCheck = false;
+      b.pendingCheck = false;
     }
   }
-
-  if (lightButton.stablePressed &&
-      !lightButton.longPressFired &&
-      now - lightButton.pressedAtMs >= LONG_PRESS_MS)
+  else if (!b.stablePressed)
   {
-    lightButton.longPressFired = true;
-    controller.onLightButtonLongPressed();
+    // Bounce settled back to the released state without a stable press.
+    b.pendingCheck = false;
   }
 }

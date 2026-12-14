@@ -4,8 +4,42 @@
 
 namespace EchoController
 {
+    namespace
+    {
+        // Top-level menu (8 items; rendered as 8 rows of 8 px, no title).
+        constexpr MenuItemDef TOP_MENU[] = {
+            {MenuItemKind::Units, "Единицы: "},
+            {MenuItemKind::Indication, "Индикация"},
+            {MenuItemKind::Observe, "Набл.: "},
+            {MenuItemKind::ResetDose, "Сброс дозы"},
+            {MenuItemKind::Beacon, "Bluetooth: "},
+            {MenuItemKind::Wake, "Пробужд: "},
+            {MenuItemKind::Alarm, "Сигнал: "},
+            {MenuItemKind::Return, "Возврат"},
+        };
+        constexpr uint8_t TOP_MENU_COUNT = sizeof(TOP_MENU) / sizeof(TOP_MENU[0]);
+
+        // "Indication" submenu.
+        constexpr MenuItemDef INDICATION_MENU[] = {
+            {MenuItemKind::Sound, "Звук: "},
+            {MenuItemKind::Light, "Свет: "},
+            {MenuItemKind::MenuBack, "<- Назад"},
+        };
+        constexpr uint8_t INDICATION_MENU_COUNT = sizeof(INDICATION_MENU) / sizeof(INDICATION_MENU[0]);
+
+        // Wake-up dose presets (µSv); 0 = no wake-up / no alarm.
+        constexpr float WAKE_PRESETS[] = {0.0f, 0.3f, 1.0f, 3.0f, 10.0f, 100.0f};
+        constexpr uint8_t WAKE_PRESET_COUNT = sizeof(WAKE_PRESETS) / sizeof(WAKE_PRESETS[0]);
+
+        // Geiger pulse sound feedback (onGeigerPulseReceived).
+        constexpr uint32_t BEEP_FREQ_HZ = 3000;   // Beep tone frequency
+        constexpr uint32_t BEEP_DURATION_MS = 50; // Beep duration
+        constexpr uint32_t CLICK_DURATION_MS = 3; // Click duration
+    }
+
     void Controller::init()
     {
+        accumulatedSinceMs = millis();
     }
 
     void Controller::tick()
@@ -15,6 +49,7 @@ namespace EchoController
         {
             dynamicRadiationLevel = radSens->getRadIntensyDynamic() * R_TO_SV_RATIO;
             staticRadiationLevel = radSens->getRadIntensyStatic() * R_TO_SV_RATIO;
+            accumulateDose(DISPLAY_UPDATE_PERIOD_MS / MS_PER_HOUR); // Mock seam
             lastDisplayUpdate = now;
             updateUI();
         }
@@ -41,84 +76,230 @@ namespace EchoController
         needUIUpdate = true;
     }
 
-    void Controller::onLightButtonShortPressed()
+    void Controller::onButton(ButtonId id, bool isLongPress)
     {
+        // Any button wakes the display (legacy behaviour).
         if (!isDisplayOn)
         {
             isDisplayOn = true;
             updateUI();
             return;
         }
-        uint32_t now = millis();
-        if (now - lastLightPress < DEBOUNCE_MS)
-            return;
-        lastLightPress = now;
 
-        isLightOn = !isLightOn;
+        // Long press is meaningful only for the Switch button: display on/off.
+        if (id == ButtonId::Switch && isLongPress)
+        {
+            isDisplayOn = false;
+            updateUI();
+            return;
+        }
+
+        if (isLongPress)
+            return;
+
+        switch (uiState)
+        {
+        case UiState::ScreenView:
+            if (id == ButtonId::Select)
+            {
+                uiState = UiState::Menu;
+                menuCursor = 0;
+            }
+            else if (id == ButtonId::Switch)
+            {
+                screen = (screen == Screen::Main) ? Screen::Accumulated : Screen::Main;
+            }
+            break;
+
+        case UiState::Menu:
+            if (id == ButtonId::Up)
+                menuCursor = (menuCursor + TOP_MENU_COUNT - 1) % TOP_MENU_COUNT;
+            else if (id == ButtonId::Down)
+                menuCursor = (menuCursor + 1) % TOP_MENU_COUNT;
+            else if (id == ButtonId::Select)
+                activateTopMenuItem();
+            break;
+
+        case UiState::Submenu:
+            if (id == ButtonId::Up)
+                submenuCursor = (submenuCursor + INDICATION_MENU_COUNT - 1) % INDICATION_MENU_COUNT;
+            else if (id == ButtonId::Down)
+                submenuCursor = (submenuCursor + 1) % INDICATION_MENU_COUNT;
+            else if (id == ButtonId::Select)
+                activateSubmenuItem();
+            break;
+        }
+
         updateUI();
     }
 
-    void Controller::onLightButtonLongPressed()
+    void Controller::activateTopMenuItem()
     {
-        if (!isDisplayOn)
+        const MenuItemDef &item = TOP_MENU[menuCursor];
+        switch (item.kind)
         {
-            isDisplayOn = true;
-            updateUI();
-            return;
+        case MenuItemKind::Units:
+            isUsingMicroSieverts = !isUsingMicroSieverts;
+            break;
+        case MenuItemKind::Indication:
+            uiState = UiState::Submenu;
+            submenuCursor = 0;
+            break;
+        case MenuItemKind::Observe:
+            isModeStatic = !isModeStatic;
+            break;
+        case MenuItemKind::ResetDose:
+            resetAccumulatedDose();
+            break;
+        case MenuItemKind::Beacon:
+            setBeaconMode(!beaconEnabled);
+            break;
+        case MenuItemKind::Wake:
+            cycleWakePreset();
+            break;
+        case MenuItemKind::Alarm:
+            cycleAlarmIntensity();
+            break;
+        case MenuItemKind::Return:
+            // Spec: "Возврат" goes to the default screen.
+            uiState = UiState::ScreenView;
+            screen = Screen::Main;
+            break;
+        default:
+            break;
         }
-        isDisplayOn = false;
-        updateUI();
     }
 
-    void Controller::onSoundButtonPressed()
+    void Controller::activateSubmenuItem()
     {
-        if (!isDisplayOn)
+        const MenuItemDef &item = INDICATION_MENU[submenuCursor];
+        switch (item.kind)
         {
-            isDisplayOn = true;
-            updateUI();
-            return;
+        case MenuItemKind::Sound:
+            soundMode = nextSoundMode(soundMode);
+            break;
+        case MenuItemKind::Light:
+            isLightOn = !isLightOn;
+            break;
+        case MenuItemKind::MenuBack:
+            uiState = UiState::Menu;
+            break;
+        default:
+            break;
         }
-        uint32_t now = millis();
-        if (now - lastSoundPress < DEBOUNCE_MS)
-            return;
-        lastSoundPress = now;
-
-        soundMode = nextSoundMode(soundMode);
-        updateUI();
     }
 
-    void Controller::onUnitsButtonPressed()
+    void Controller::cycleWakePreset()
     {
-        if (!isDisplayOn)
-        {
-            isDisplayOn = true;
-            updateUI();
-            return;
-        }
-        uint32_t now = millis();
-        if (now - lastUnitsPress < DEBOUNCE_MS)
-            return;
-        lastUnitsPress = now;
-
-        isUsingMicroSieverts = !isUsingMicroSieverts;
-        updateUI();
+        wakePresetIndex = (wakePresetIndex + 1) % WAKE_PRESET_COUNT;
+        applyWakeUpPolicy();
     }
 
-    void Controller::onModeButtonPressed()
+    void Controller::cycleAlarmIntensity()
     {
-        if (!isDisplayOn)
-        {
-            isDisplayOn = true;
-            updateUI();
-            return;
-        }
-        uint32_t now = millis();
-        if (now - lastModePress < DEBOUNCE_MS)
-            return;
-        lastModePress = now;
+        alarmIntensity = (alarmIntensity % 3) + 1; // 1 -> 2 -> 3 -> 1
+    }
 
-        isModeStatic = !isModeStatic;
-        updateUI();
+    // --- UI state accessors ---
+
+    UiState Controller::getUiState() const
+    {
+        return uiState;
+    }
+
+    Screen Controller::getScreen() const
+    {
+        return screen;
+    }
+
+    const MenuItemDef *Controller::currentMenu(uint8_t *count) const
+    {
+        if (uiState == UiState::Submenu)
+        {
+            *count = INDICATION_MENU_COUNT;
+            return INDICATION_MENU;
+        }
+        *count = TOP_MENU_COUNT;
+        return TOP_MENU;
+    }
+
+    uint8_t Controller::getMenuCount() const
+    {
+        uint8_t count = 0;
+        currentMenu(&count);
+        return count;
+    }
+
+    uint8_t Controller::getMenuCursor() const
+    {
+        return uiState == UiState::Submenu ? submenuCursor : menuCursor;
+    }
+
+    MenuItemKind Controller::getMenuKind(uint8_t index) const
+    {
+        uint8_t count = 0;
+        const MenuItemDef *menu = currentMenu(&count);
+        return index < count ? menu[index].kind : MenuItemKind::Return;
+    }
+
+    const char *Controller::getMenuTitle(uint8_t index) const
+    {
+        uint8_t count = 0;
+        const MenuItemDef *menu = currentMenu(&count);
+        return index < count ? menu[index].title : "";
+    }
+
+    // --- Mocked settings ---
+
+    bool Controller::getBeaconEnabled() const
+    {
+        return beaconEnabled;
+    }
+
+    float Controller::getWakeThresholdSv() const
+    {
+        return WAKE_PRESETS[wakePresetIndex];
+    }
+
+    uint8_t Controller::getAlarmIntensity() const
+    {
+        return alarmIntensity;
+    }
+
+    void Controller::setBeaconMode(bool enabled)
+    {
+        beaconEnabled = enabled;
+        // TODO: enable/disable BLE beacon (mock for now)
+    }
+
+    void Controller::applyWakeUpPolicy()
+    {
+        // TODO: when accumulated dose >= getWakeThresholdSv() (if non-zero),
+        // wake the display and trigger the alarm at alarmIntensity.
+    }
+
+    // --- Accumulated dose (mock) ---
+
+    float Controller::getAccumulatedDoseSv() const
+    {
+        return accumulatedDoseSv;
+    }
+
+    uint32_t Controller::getAccumulatedSinceSeconds() const
+    {
+        return (millis() - accumulatedSinceMs) / 1000;
+    }
+
+    void Controller::accumulateDose(float deltaHours)
+    {
+        // TODO: integrate the observed dose rate into accumulatedDoseSv.
+        (void)deltaHours;
+    }
+
+    void Controller::resetAccumulatedDose()
+    {
+        accumulatedDoseSv = 0;
+        accumulatedSinceMs = millis();
     }
 
     float Controller::getBatteryLevelVoltage() const
@@ -205,11 +386,11 @@ namespace EchoController
             break;
 
         case SoundMode::Beep:
-            buzzCallback(3000, 50);
+            buzzCallback(BEEP_FREQ_HZ, BEEP_DURATION_MS);
             break;
 
         case SoundMode::Click:
-            buzzCallback(3000, 3);
+            buzzCallback(BEEP_FREQ_HZ, CLICK_DURATION_MS);
             break;
 
         default:
@@ -322,9 +503,9 @@ namespace EchoController
 
         // Force explicit double-precision calculations
         double raw_double = (double)raw_value;
-        double step1 = raw_double * 2.4;
-        double step2 = step1 / 4095.0;
-        double vddh = 5.0 * step2;
+        double step1 = raw_double * ADC_SCALE_FACTOR;
+        double step2 = step1 / ADC_FULL_SCALE;
+        double vddh = ADC_RANGE_VOLTS * step2;
 
         return (float)vddh;
     }

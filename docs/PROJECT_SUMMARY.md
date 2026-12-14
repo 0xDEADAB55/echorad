@@ -17,17 +17,19 @@ footprint, S140 SoftDevice, UF2 bootloader). Custom PCB designed in KiCad/EasyED
 | Buzzer | `PIN_002` (P0.02) | `tone()` |
 | Pulse indicator LED | `PIN_017` (P0.17) | 50 ms blink per pulse |
 | Onboard red LED | `PIN_015` (P0.15) | nice!nano clone "LED" |
-| Button K1 sound | `PIN_104` | FALLING ISR, cycles sound mode |
-| Button K2 light | `PIN_011` | CHANGE ISR + debounce(50 ms)/long-press(700 ms) in loop |
-| Button K3 units | `PIN_100` | FALLING ISR, µSv/h ↔ mR/h |
-| Button K4 mode | `PIN_024` | FALLING ISR, static ↔ dynamic |
+| Button K1 "sound" → **Up** | `PIN_104` | CHANGE ISR (flag only); menu up |
+| Button K2 "light" → **Down** | `PIN_011` | CHANGE ISR (flag only); menu down |
+| Button K3 "units" → **Select** | `PIN_100` | CHANGE ISR (flag only); menu/select, cycles values |
+| Button K4 "mode" → **Switch** | `PIN_024` | short = screen switch; long (700 ms) = display on/off |
 | I²C OLED | `Wire.setPins(PIN_115, PIN_113)` | SDA=P1.15, SCL=P1.13, 100 kHz |
 
 Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrupt).
 
 ## Code architecture
 
-- `src/main.cpp` — wiring, ISRs, button debounce/long-press, WFE sleep loop.
+- `src/main.cpp` — wiring, flag-only button ISRs (all four, CHANGE edge), generic
+  `updateButton()` debounce (50 ms) + short/long classification (700 ms) in the loop,
+  WFE sleep loop. Dispatches `controller.onButton(ButtonId, isLongPress)`.
 - `lib/EchoController` — business logic (`Controller` class):
   - polls RadSens every 2 s: `getRadIntensyDynamic()` (<123 s) / `getRadIntensyStatic()` (500 s),
     ×0.00877 → µSv/h (constant `R_TO_SV_RATIO`; renamed 2026-12-14 from the misleadingly
@@ -36,12 +38,23 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
   - battery: SAADC on VDDHDIV5 (nRF52 errata-212 workaround), sample every 10 s,
     100-sample rolling average, charging via `USBREGSTATUS` VBUSDETECT,
     voltage→% interpolation table (4.15 V=100 % … 3.50 V=5 %).
-  - UI state: SoundMode {NoSound, Beep, Click}, µSv/h vs mR/h, static/dynamic,
-    display on/off; any button wakes a turned-off display; per-button 200 ms debounce.
+  - UI state (redesign 2026-12-14): `onButton(ButtonId, isLongPress)` is a state machine
+    over `UiState {ScreenView, Menu, Submenu}` × `Screen {Main, Accumulated}`.
+    Settings: SoundMode {NoSound, Beep, Click}, µSv/h vs mR/h, static/dynamic observe,
+    display on/off (long-press Switch; any button wakes a turned-off display),
+    beacon/wake/alarm (mocked). Menus are data-driven (`TOP_MENU` / `INDICATION_MENU`,
+    .cpp anonymous namespace). Mock seams (bodies = TODO): `accumulateDose()` (called
+    from tick), `setBeaconMode()`, `applyWakeUpPolicy()`; `resetAccumulatedDose()`
+    really zeroes the accumulator + timestamp.
 - `lib/Display` (`EchoDisplay::Display`) — SSD1306 128×64 @ 0x3C. Splash 3 s at boot.
   Battery glyph + voltage, uptime (д/ч/м/с), "дин/срд" (dynamic/average) lines,
   status word by threshold: <0.3 НОРМ.ФОН, <1.0 НОРМ+ФОН, <3.0 ПОВЫШЕН,
   <10.0 ВЫСОКИЙ, <100.0 ОПАСНОСТЬ, else АВАРИЯ (µSv/h). Right icon column.
+  `repaint()` dispatches on UiState: main screen / accumulated-dose screen (mock:
+  "НАКОПЛЕНО" + dose + "с сброса") / top menu (no title; 10 px pitch = 2 px gap,
+  8 px top margin, cursor-follow scroll showing 5 of 8 rows) / Indication
+  submenu (16 px rows with sound/light icons). Icon column: sound, light, units,
+  screen indicator (placeholder = unit bitmaps until dedicated icons are made).
 - `lib/FontTimesNR|FontFreeMono|FontBat6|FontBahamas` — GFX font headers
   (Times New Roman Cyrillic 6 pt main font, FreeMono digits, Bat6 battery glyph).
 
@@ -87,10 +100,17 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
 
 ## Other notes / known quirks
 
-- Button ISRs call `controller.on*ButtonPressed()` which mutates non-volatile state and
-  calls `millis()` — ISR-safety smell, works in practice with WFE sleep.
-- `impulseReceived` declared `volatile uint32_t` but assigned `false`; `Controller::init()`
-  is a no-op; RadSens `init()` never called explicitly (constructor handles I²C).
+- ~~Button ISR-safety smell~~ fixed in the 2026-12-14 redesign: all four ISRs only set
+  a volatile flag; debouncing and dispatch happen in the loop.
+- `impulseReceived` declared `volatile uint32_t` but assigned `false`; RadSens `init()`
+  never called explicitly (constructor handles I²C). `Controller::init()` only stamps
+  the accumulated-dose reset timestamp.
+- Redesign leftovers (2026-12-14): `image_mode_dyn/stat_bits` no longer drawn (observe
+  moved into the menu as text "динам/стат"); wake threshold prints its unit explicitly
+  ("Пробужд: 100 мкЗв" — digit-font value + main-font unit, same technique as the
+  radiation lines; always мкЗв, never converted to R); screen-switch indicator reuses
+  the unit bitmaps (user will redo icon content manually); accumulated dose /
+  Bluetooth / wake-up / alarm are mocked (see mock seams above).
 - Unused code (audited 2026-12-14): `RED_LED` (main.cpp), `loops`/`frame` counters
   (write-only), `BatteryChargingCallback` typedef, `Display::clear/print/printNumber`
   (never called), `Display::isUsbConnected` (declared, never defined or called),
