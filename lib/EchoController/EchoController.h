@@ -61,13 +61,15 @@ namespace EchoController
     {
         ScreenView, // Main or Accumulated screen
         Menu,       // Top-level menu
-        Submenu     // Submenu (currently only "Indication")
+        Submenu     // Submenu ("Indication", "Reset" or "Dose")
     };
 
     enum class MenuItemKind : uint8_t
     {
         Units,      // Toggle µSv/h <-> µR/h
         Indication, // Open submenu (sound + light)
+        Reset,      // Open submenu (destructive resets, two levels deep)
+        DoseMenu,   // Open submenu (manual dose save)
         Observe,    // Toggle dynamic <-> static observation
         ResetDose,  // Action: reset accumulated dose
         Beacon,     // Toggle Bluetooth beacon (mock)
@@ -76,10 +78,18 @@ namespace EchoController
         LevelAlarm, // Cycle current-level alarm presets (µSv/h)
         AutoOff,    // Cycle auto display-off timer
         FactoryReset, // Action: wipe both persisted files, restore defaults
+        SaveDose,   // Confirmed action: persist the current accumulated dose
         Return,     // Action: return to default screen
         Sound,      // Submenu: cycle sound mode
         Light,      // Submenu: toggle light
         MenuBack    // Submenu: back to top menu
+    };
+
+    enum class SubmenuId : uint8_t
+    {
+        Indication, // Sound + light
+        Reset,      // Destructive actions (dose reset, factory reset)
+        Dose        // Manual dose save
     };
 
     enum class AlarmKind : uint8_t
@@ -125,6 +135,11 @@ namespace EchoController
         uint8_t getMenuCursor() const; // Cursor at the current menu level
         MenuItemKind getMenuKind(uint8_t index) const;
         const char *getMenuTitle(uint8_t index) const;
+
+        // --- Confirmation step (read by Display) ---
+        bool getConfirmPending() const;
+        const char *getConfirmTitle() const; // Action being confirmed
+        uint8_t getConfirmCursor() const;    // 0 = да, 1 = нет
 
         // --- Mocked settings (values stored; hardware behaviour TODO) ---
         bool getBeaconEnabled() const;
@@ -225,7 +240,14 @@ namespace EchoController
         UiState uiState = UiState::ScreenView;
         Screen screen = Screen::Main;
         uint8_t menuCursor = 0;    // Top menu
-        uint8_t submenuCursor = 0; // "Indication" submenu
+        uint8_t submenuCursor = 0; // Active submenu
+        SubmenuId activeSubmenu = SubmenuId::Indication; // Which submenu is open
+
+        // Explicit confirmation step for destructive submenu actions
+        bool confirmPending = false;
+        MenuItemKind confirmKind = MenuItemKind::ResetDose;
+        const char *confirmTitle = "";
+        uint8_t confirmCursor = 1; // 0 = да, 1 = нет — default: нет (safe side)
 
         // Mocked settings
         bool beaconEnabled = false;

@@ -10,15 +10,15 @@ namespace EchoController
         // Top-level menu (11 items; scrollable, no title).
         constexpr MenuItemDef TOP_MENU[] = {
             {MenuItemKind::Units, "Единицы: "},
-            {MenuItemKind::Indication, "Индикация"},
+            {MenuItemKind::Indication, "Индикация ->"},
             {MenuItemKind::Observe, "Набл.: "},
-            {MenuItemKind::ResetDose, "Сброс дозы"},
+            {MenuItemKind::Reset, "Сброс ->"},
+            {MenuItemKind::DoseMenu, "Доза ->"},
             {MenuItemKind::Beacon, "Bluetooth: "},
             {MenuItemKind::Wake, "Пробужд: "},
             {MenuItemKind::LevelAlarm, "Трев.уров "},
             {MenuItemKind::Alarm, "Трев.нак "},
             {MenuItemKind::AutoOff, "Автооткл: "},
-            {MenuItemKind::FactoryReset, "Сброс настр."},
             {MenuItemKind::Return, "Возврат"},
         };
         constexpr uint8_t TOP_MENU_COUNT = sizeof(TOP_MENU) / sizeof(TOP_MENU[0]);
@@ -31,6 +31,22 @@ namespace EchoController
         };
         constexpr uint8_t INDICATION_MENU_COUNT = sizeof(INDICATION_MENU) / sizeof(INDICATION_MENU[0]);
 
+        // "Reset" submenu — the destructive actions live behind two levels of
+        // navigation so a stray button press can't wipe them.
+        constexpr MenuItemDef RESET_MENU[] = {
+            {MenuItemKind::ResetDose, "Сброс дозы"},
+            {MenuItemKind::FactoryReset, "Сброс настр."},
+            {MenuItemKind::MenuBack, "<- Назад"},
+        };
+        constexpr uint8_t RESET_MENU_COUNT = sizeof(RESET_MENU) / sizeof(RESET_MENU[0]);
+
+        // "Dose" submenu — manual dose actions (also behind a confirmation).
+        constexpr MenuItemDef DOSE_MENU[] = {
+            {MenuItemKind::SaveDose, "Сохранить дозу"},
+            {MenuItemKind::MenuBack, "<- Назад"},
+        };
+        constexpr uint8_t DOSE_MENU_COUNT = sizeof(DOSE_MENU) / sizeof(DOSE_MENU[0]);
+
         // Wake-up dose presets (µSv); 0 = no wake-up / no alarm.
         constexpr float WAKE_PRESETS[] = {0.0f, 0.3f, 1.0f, 3.0f, 10.0f, 100.0f};
         constexpr uint8_t WAKE_PRESET_COUNT = sizeof(WAKE_PRESETS) / sizeof(WAKE_PRESETS[0]);
@@ -38,11 +54,11 @@ namespace EchoController
         // Alarm dose presets (µSv); 0 = no alarm. 0.44 µSv/h ≈ 50 µR/h —
         // slightly above normal background: the lowest alarm level; the rest
         // escalate to 1 mSv (rendered as мЗв).
-        constexpr float ALARM_PRESETS[] = {0.0f, 0.001f, 0.44f, 1.0f, 10.0f, 100.0f, 1000.0f};
+        constexpr float ALARM_PRESETS[] = {0.0f, 0.44f, 1.0f, 10.0f, 100.0f, 1000.0f};
         constexpr uint8_t ALARM_PRESET_COUNT = sizeof(ALARM_PRESETS) / sizeof(ALARM_PRESETS[0]);
 
         // Current-level alarm presets (µSv/h); 0 = no level alarm.
-        constexpr float LEVEL_ALARM_PRESETS[] = {0.0f,0.05f, 0.5f, 1.0f, 3.0f, 10.0f, 100.0f};
+        constexpr float LEVEL_ALARM_PRESETS[] = {0.0f,0.25f, 0.5f, 1.0f, 3.0f, 10.0f, 100.0f};
         constexpr uint8_t LEVEL_ALARM_PRESET_COUNT = sizeof(LEVEL_ALARM_PRESETS) / sizeof(LEVEL_ALARM_PRESETS[0]);
 
         // Snooze delays for the level alarm (seconds); index 0 = off.
@@ -209,6 +225,32 @@ namespace EchoController
         if (isLongPress)
             return;
 
+        // Confirmation step for confirmed submenu actions: Up/Down choose
+        // да/нет (default: нет), Select executes (да) or cancels (нет),
+        // Switch cancels.
+        if (confirmPending && uiState == UiState::Submenu)
+        {
+            if (id == ButtonId::Up || id == ButtonId::Down)
+                confirmCursor = (confirmCursor + 1) % 2;
+            else if (id == ButtonId::Select)
+            {
+                if (confirmCursor == 0)
+                {
+                    if (confirmKind == MenuItemKind::ResetDose)
+                        resetAccumulatedDose();
+                    else if (confirmKind == MenuItemKind::FactoryReset)
+                        factoryReset();
+                    else if (confirmKind == MenuItemKind::SaveDose)
+                        saveDose();
+                }
+                confirmPending = false;
+            }
+            else if (id == ButtonId::Switch)
+                confirmPending = false; // cancel → back to the submenu
+            updateUI();
+            return;
+        }
+
         switch (uiState)
         {
         case UiState::ScreenView:
@@ -245,14 +287,18 @@ namespace EchoController
             break;
 
         case UiState::Submenu:
+        {
+            uint8_t count = 0;
+            currentMenu(&count);
             if (id == ButtonId::Up)
-                submenuCursor = (submenuCursor + INDICATION_MENU_COUNT - 1) % INDICATION_MENU_COUNT;
+                submenuCursor = (submenuCursor + count - 1) % count;
             else if (id == ButtonId::Down)
-                submenuCursor = (submenuCursor + 1) % INDICATION_MENU_COUNT;
+                submenuCursor = (submenuCursor + 1) % count;
             else if (id == ButtonId::Select)
                 activateSubmenuItem();
             else if (id == ButtonId::Switch)
                 uiState = UiState::Menu; // Switch = "<- Назад" (not an exit: no save)
+        }
             break;
         }
 
@@ -268,14 +314,24 @@ namespace EchoController
             isUsingMicroSieverts = !isUsingMicroSieverts;
             break;
         case MenuItemKind::Indication:
+            activeSubmenu = SubmenuId::Indication;
             uiState = UiState::Submenu;
             submenuCursor = 0;
             break;
+        case MenuItemKind::Reset:
+            activeSubmenu = SubmenuId::Reset;
+            uiState = UiState::Submenu;
+            submenuCursor = 0;
+            confirmPending = false;
+            break;
+        case MenuItemKind::DoseMenu:
+            activeSubmenu = SubmenuId::Dose;
+            uiState = UiState::Submenu;
+            submenuCursor = 0;
+            confirmPending = false;
+            break;
         case MenuItemKind::Observe:
             isModeStatic = !isModeStatic;
-            break;
-        case MenuItemKind::ResetDose:
-            resetAccumulatedDose();
             break;
         case MenuItemKind::Beacon:
             setBeaconMode(!beaconEnabled);
@@ -292,9 +348,6 @@ namespace EchoController
         case MenuItemKind::AutoOff:
             cycleAutoOff();
             break;
-        case MenuItemKind::FactoryReset:
-            factoryReset();
-            break;
         case MenuItemKind::Return:
             // Spec: "Возврат" goes to the default screen (and saves settings).
             exitMenu();
@@ -306,7 +359,9 @@ namespace EchoController
 
     void Controller::activateSubmenuItem()
     {
-        const MenuItemDef &item = INDICATION_MENU[submenuCursor];
+        uint8_t count = 0;
+        const MenuItemDef *menu = currentMenu(&count);
+        const MenuItemDef &item = menu[submenuCursor];
         switch (item.kind)
         {
         case MenuItemKind::Sound:
@@ -314,6 +369,16 @@ namespace EchoController
             break;
         case MenuItemKind::Light:
             isLightOn = !isLightOn;
+            break;
+        case MenuItemKind::ResetDose:
+        case MenuItemKind::FactoryReset:
+        case MenuItemKind::SaveDose:
+            // Confirmed actions require an explicit да/нет confirmation;
+            // the default answer is "нет" (the safe side).
+            confirmPending = true;
+            confirmKind = item.kind;
+            confirmTitle = item.title;
+            confirmCursor = 1; // нет by default
             break;
         case MenuItemKind::MenuBack:
             uiState = UiState::Menu;
@@ -359,6 +424,7 @@ namespace EchoController
         // and persist the settings — the only place they are written.
         uiState = UiState::ScreenView;
         screen = Screen::Main;
+        confirmPending = false;
         saveSettings();
     }
 
@@ -730,6 +796,16 @@ namespace EchoController
     {
         if (uiState == UiState::Submenu)
         {
+            if (activeSubmenu == SubmenuId::Reset)
+            {
+                *count = RESET_MENU_COUNT;
+                return RESET_MENU;
+            }
+            if (activeSubmenu == SubmenuId::Dose)
+            {
+                *count = DOSE_MENU_COUNT;
+                return DOSE_MENU;
+            }
             *count = INDICATION_MENU_COUNT;
             return INDICATION_MENU;
         }
@@ -761,6 +837,21 @@ namespace EchoController
         uint8_t count = 0;
         const MenuItemDef *menu = currentMenu(&count);
         return index < count ? menu[index].title : "";
+    }
+
+    bool Controller::getConfirmPending() const
+    {
+        return confirmPending;
+    }
+
+    const char *Controller::getConfirmTitle() const
+    {
+        return confirmTitle;
+    }
+
+    uint8_t Controller::getConfirmCursor() const
+    {
+        return confirmCursor;
     }
 
     // --- Mocked settings ---

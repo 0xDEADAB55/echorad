@@ -99,6 +99,7 @@ namespace EchoDisplay
     {
         drawBatteryLevel();
         drawUptime();
+        drawIconColumn(); // Same icon column as the main screen
 
         display.setCursor(ACCUM_X, ACCUM_TITLE_Y);
         display.setFont(MAIN_FONT);
@@ -114,14 +115,14 @@ namespace EchoDisplay
         display.setFont(LARGE_FONT);
         display.print(doseStr);
         display.setFont(MAIN_FONT);
-        display.print(usingSv ? " мкЗв" : " мкР");
+        display.print(usingSv ? "мкЗв" : "мкР");
 
         // Time since the last reset.
         char sinceStr[STR_BUF];
         formatUptime(sinceStr, sizeof(sinceStr), controller->getAccumulatedSinceSeconds());
         display.setCursor(ACCUM_X, ACCUM_SINCE_Y);
         display.setFont(MAIN_FONT);
-        display.print("с сброса: ");
+        display.print("период: ");
         display.setFont(DIGIT_FONT);
         display.print(sinceStr);
     }
@@ -183,7 +184,7 @@ namespace EchoDisplay
         }
         else
         {
-            const char *label = controller->getAccAlarmOffMode() == 0 ? "выкл" : "далее";
+            const char *label = controller->getAccAlarmOffMode() == 0 ? "выкл" : "след.ур";
             formatFixedWidthRow(snoozeStr, sizeof(snoozeStr), label, SNOOZE_ROW_WIDTH);
         }
         display.setCursor(0, 60);
@@ -337,10 +338,18 @@ namespace EchoDisplay
                 display.print(label);
             }
         }
+        drawMenuButtons();
     }
 
     void Display::renderSubmenu()
     {
+        if (controller->getConfirmPending())
+        {
+            renderConfirmPrompt(); // да/нет step for destructive actions
+            drawMenuButtons();
+            return;
+        }
+
         const uint8_t count = controller->getMenuCount();
         const uint8_t cursor = controller->getMenuCursor();
 
@@ -355,9 +364,30 @@ namespace EchoDisplay
             display.print(i == cursor ? ">" : " ");
             display.setCursor(MENU_LABEL_X, y);
             display.print(label);
-
-            drawSubmenuRowIcon(y, controller->getMenuKind(i));
         }
+        drawMenuButtons();
+    }
+
+    void Display::renderConfirmPrompt()
+    {
+        // Explicit confirmation for the destructive reset actions.
+        display.setCursor(MENU_LABEL_X, 16);
+        display.setFont(MAIN_FONT);
+        display.println(controller->getConfirmTitle());
+
+        display.setCursor(MENU_LABEL_X, 30);
+        display.setFont(MAIN_FONT);
+        display.println("выполнить?");
+
+        display.setCursor(MENU_CURSOR_X, 44);
+        display.setFont(MAIN_FONT);
+        display.print(controller->getConfirmCursor() == 0 ? ">" : " ");
+        display.print("да");
+
+        display.setCursor(MENU_CURSOR_X, 54);
+        display.setFont(MAIN_FONT);
+        display.print(controller->getConfirmCursor() == 1 ? ">" : " ");
+        display.print("нет");
     }
 
     void Display::formatMenuItemLabel(char *buf, size_t bufSize, uint8_t index)
@@ -405,7 +435,7 @@ namespace EchoDisplay
                 modeName = "нет";
                 break;
             case EchoController::SoundMode::Beep:
-                modeName = "гудок";
+                modeName = "писк";
                 break;
             case EchoController::SoundMode::Click:
                 modeName = "щелчок";
@@ -427,59 +457,38 @@ namespace EchoDisplay
         }
     }
 
-    void Display::drawSubmenuRowIcon(int y, EchoController::MenuItemKind kind)
-    {
-        switch (kind)
-        {
-        case EchoController::MenuItemKind::Sound:
-            switch (controller->GetSoundMode())
-            {
-            case EchoController::SoundMode::NoSound:
-                display.drawBitmap(106, y, image_volume_no_sound_bits, 18, 16, 1);
-                break;
-            case EchoController::SoundMode::Beep:
-                display.drawBitmap(110, y, image_volume_sound_bits, 14, 15, 1);
-                break;
-            case EchoController::SoundMode::Click:
-                display.drawBitmap(111, y, image_volume_click_bits, 13, 15, 1);
-                break;
-            default:
-                break;
-            }
-            break;
-        case EchoController::MenuItemKind::Light:
-            if (controller->getIsLightOn())
-            {
-                display.drawBitmap(108, y, image_light_bits, 16, 16, 1);
-            }
-            else
-            {
-                display.drawBitmap(112, y + 1, image_no_ligth_bits, 8, 14, 1);
-            }
-            break;
-        default:
-            break;
-        }
-    }
-
     void Display::drawIconColumn()
     {
         drawSound();
         drawLight();
-        drawUnits();
+        drawMenuIcon();
         drawModeIndicator();
     }
 
+
+    void Display::drawMenuButtons()
+    {
+        // arrow_up
+        display.drawBitmap(122, 1, image_arrow_up_bits, 5, 7, 1);
+        // arrow_down
+        display.drawBitmap(122, 16, image_arrow_down_bits, 5, 7, 1);
+        // arrow_return
+        display.drawBitmap(120, 54, image_arrow_return_bits, 7, 5, 1);
+        // arrow_right
+        display.drawBitmap(120, 35, image_arrow_right_bits, 7, 5, 1);
+    }
+
+
     void Display::drawModeIndicator()
     {
-        // Observe-mode icon (as before the redesign): static / dynamic.
-        if (controller->getIsModeObserveStatic())
+        // Draw icon according to screen
+        if (controller->getScreen() == EchoController::Screen::Main)
         {
-            display.drawBitmap(ICON_COL_X, ICON_SCREEN_Y, image_mode_stat_bits, 15, 15, 1);
+            display.drawBitmap(ICON_COL_X, ICON_SCREEN_Y, image_mode_dyn_bits, 15, 15, 1);
         }
         else
         {
-            display.drawBitmap(ICON_COL_X, ICON_SCREEN_Y, image_mode_dyn_bits, 15, 15, 1);
+            display.drawBitmap(ICON_COL_X, ICON_SCREEN_Y, image_mode_stat_bits, 15, 15, 1);
         }
     }
 
@@ -645,6 +654,13 @@ namespace EchoDisplay
             // mkR/H units
             display.drawBitmap(ICON_COL_X, ICON_UNITS_Y, image_no_unit_bits, 15, 15, 1);
         }
+    }
+
+    
+    void Display::drawMenuIcon()
+    {
+            // display.drawBitmap(ICON_COL_X, ICON_UNITS_Y, image_menu_bits, 15, 15, 1); // Old style menu, just M
+            display.drawBitmap(ICON_COL_X, ICON_UNITS_Y, image_menu_gear_bits, 14, 14, 1);
     }
 
     void Display::drawSplash()
