@@ -18,8 +18,8 @@
 //   Serial                -> USB CDC ACM console (printk)
 //
 // Not here yet (later migration steps):
-//   - the display is a console-dump mock (lib/display_mock) until the
-//     SSD1306 port (step 6)
+//   - power optimization, BLE (the display is real since step 6:
+//     lib/display_zephyr + vendored Adafruit GFX/SSD1306 in lib_external)
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
@@ -279,7 +279,7 @@ int main(void)
 	// Same wiring as the Arduino main: the controller takes the sensor + the
 	// buzz/blink callbacks; the display pulls UI state from the controller.
 	EchoController::Controller controller(&radSens, buzz, blink);
-	EchoDisplay::Display display(&controller);
+    EchoDisplay::Display display(DEVICE_DT_GET(DT_NODELABEL(i2c0)), &controller);
 	gController = &controller;
 
 	display.init();

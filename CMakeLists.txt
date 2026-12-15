@@ -18,17 +18,30 @@ project(echorad)
 target_sources(app PRIVATE
   src/main.cpp
   src/rad_sens.cpp
-  lib/display_mock/Display.cpp
+  lib/display_zephyr/Display.cpp
+  lib/arduino_compat/Print.cpp
+  lib_external/Adafruit_GFX/Adafruit_GFX.cpp
+  lib_external/Adafruit_SSD1306/Adafruit_SSD1306.cpp
   lib/EchoController/EchoController.cpp
 )
 
 target_include_directories(app PRIVATE
   lib
-  lib/display_mock
+  lib/display_zephyr
   lib/EchoController
+  lib/arduino_compat
+  lib_external/Adafruit_GFX
+  lib_external/Adafruit_SSD1306
+  lib/FontTimesNR
+  lib/FontFreeMono
+  lib/FontBat6
   include
   src
 )
+
+# PROGMEM is a no-op on ARM (data lives in flash anyway); the vendored
+# Adafruit sources and Display.h use it for AVR compatibility (step 6).
+zephyr_compile_definitions(PROGMEM=)
 
 # nRF SDK (MDK) register headers for the battery code (step 5): nrf.h is
 # Zephyr-aware (pulls in the nrfx wrapper's mdk_config.h) and selects the
