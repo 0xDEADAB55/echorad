@@ -1,6 +1,6 @@
 # ECHORAD — Project Summary (memory for future sessions)
 
-_Last updated: 2026-12-14_
+_Last updated: 2026-12-16 (Zephyr/NCS migration complete — see below)_
 
 ## What it is
 
@@ -8,6 +8,50 @@ Portable Geiger-counter dosimeter based on the **ClimateGuard RadSens** module
 (I²C @ 0x66), firmware for an **nRF52840 board**: AliExpress ProMicro-nRF52840
 clone, "somewhat compatible with nice!nano v2" (nice!nano v2 = ProMicro
 footprint, S140 SoftDevice, UF2 bootloader). Custom PCB designed in KiCad/EasyEDA.
+
+## Zephyr/NCS migration (2026-12-15/16 — steps 1–6 complete)
+
+The firmware was ported from PlatformIO/Arduino to **nRF Connect SDK 3.4.3
+(= Zephyr 4.4.2)**, board target `promicro_nrf52840/nrf52840/uf2` (the Zephyr
+in-tree board for this ProMicro clone — see "Board-ecosystem research" below
+for why this path was chosen). Branch `migrate-to-zephyr`; the Arduino-era tip
+is commit `cd7cfd9` (the reference diff point).
+
+Migration rules (user): port current logic only — no new logic, no fixes; keep
+C++; pins must not move; dead code deleted; buzzer on hardware PWM; work one
+step at a time, commit only after the user verifies on hardware.
+
+Steps and commits:
+
+1–2. `0e414eb` — Zephyr scaffold + platform layer (`src/main.cpp`: millis seam,
+   flag-only button ISRs + debounce/long-press, PWM2 buzzer, Geiger ISR,
+   console) + RadSens driver (`src/rad_sens.{h,cpp}`, regs 0x03/0x06 only).
+3. `9696b81` — EchoController wired into the app; console-dump mock display
+   (`lib/display_mock`, out of the build since step 6).
+4. `020b375` — persistence: littlefs on the Storage partition (`/lfs`, fstab in
+   `app.overlay`); blobs `/lfs/echorad.cfg` + `/lfs/echorad.dose` (same
+   magic/version format as the Arduino LittleFS files).
+5. `b475757` — battery: `readBatteryVoltage()` + USBREGSTATUS charging detect
+   restored byte-for-byte; SDK register headers taken from the nrfx module
+   (`modules/hal/nordic/nrfx/bsp/stable/mdk`, added to the include path in
+   CMakeLists — the nrfx wrapper computes MDK_DIR but never adds it); `<nrf.h>`
+   + `<nrf52_erratas.h>` included explicitly. Hardware verification was
+   deferred by the user (now checkable on the OLED main screen).
+6. `0a280e1` — real SSD1306 display: Adafruit_GFX + Adafruit_SSD1306 vendored
+   into `lib_external/` (copied from the PIO libdeps cache; the build no longer
+   touches PlatformIO), patched I2C-only; hand-made `lib/arduino_compat`
+   (minimal Print, Wire-compatible I2C adapter); `lib/display_zephyr` port with
+   only the transport seam changed (rendering logic byte-identical);
+   `CONFIG_HEAP_MEM_POOL_SIZE=4096` (the driver mallocs its 1 KiB framebuffer;
+   the heap was off by default) + `CONFIG_PICOLIBC_IO_FLOAT=y` (printFloat uses
+   snprintf %f). WIRE_MAX restored to the Arduino value (63). Verified on
+   hardware by the user.
+
+Deferred (later phases): power optimization (the loop currently ends in
+`k_msleep(1)`; the Arduino original used `__SEV()/__WFE()`), BLE beacon (still
+mocked; the menu item was commented out in `cd7cfd9`).
+
+The PlatformIO tree is parked — see "Build setup — PlatformIO (parked)" below.
 
 ## Hardware / pin map (from src/main.cpp)
 
@@ -23,9 +67,23 @@ footprint, S140 SoftDevice, UF2 bootloader). Custom PCB designed in KiCad/EasyED
 | Button K4 "mode" → **Switch** | `PIN_024` | short = screen switch (back inside menu); long (700 ms) = display on/off |
 | I²C OLED | `Wire.setPins(PIN_115, PIN_113)` | SDA=P1.15, SCL=P1.13, 100 kHz |
 
+> Arduino-era constants. The Zephyr app uses the same physical pins via
+> `gpio0`/`gpio1` (identity map — the nicenano variant's `g_ADigitalPinMap` is
+> identity); buzzer = PWM2 ch0 (P0.02); I²C = I2C0 remapped to P1.15/P1.13 in
+> `app.overlay` (the board-default P1.00/P0.11 collide with Select/Down).
+
 Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrupt).
+The Zephyr port uses `k_msleep(1)` until the power-optimization phase.
 
 ## Code architecture
+
+> The Arduino-era description below still documents the business logic, which
+> the Zephyr port preserves byte-for-byte. File-level changes in the Zephyr
+> tree: `src/main.cpp` is now the Zephyr app (platform layer + wiring; the
+> Arduino main survives as `src/main_arduino.cpp`); the display lives in
+> `lib/display_zephyr` (+ `lib/arduino_compat`, `lib_external/Adafruit_*`);
+> persistence is Zephyr-FS littlefs (`/lfs/...`); battery uses the nRF SDK
+> SAADC headers directly.
 
 - `src/main.cpp` — wiring, flag-only button ISRs (all four, CHANGE edge), generic
   `updateButton()` debounce (50 ms) + short/long classification (700 ms) in the loop,
@@ -89,7 +147,22 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
 - `lib/FontTimesNR|FontFreeMono|FontBat6|FontBahamas` — GFX font headers
   (Times New Roman Cyrillic 6 pt main font, FreeMono digits, Bat6 battery glyph).
 
-## Build setup (portable, since 2026-12-14)
+## Build (Zephyr/NCS — primary, since 2026-12-16)
+
+- Prerequisite: nRF Connect SDK 3.4.3 (toolchain + `west`). Dev machine: NCS at
+  `C:\tools\ncs\v3.4.3`, toolchain `C:\ncs\toolchains\5f5ef0cea0`.
+- Build: `west build -b promicro_nrf52840/nrf52840/uf2 .` from the project root
+  (`ZEPHYR_BASE` must point at the NCS zephyr dir when west is not on PATH).
+  Output: `build/echorad/zephyr/zephyr.uf2` (~213 KB; FLASH ~13 %, RAM ~9 %).
+- Flash: copy the UF2 onto the board's UF2 drive (double reset press), or
+  `west flash -d build`. See `commands.md`.
+- Config highlights (`prj.conf`): CPP, GPIO/PWM/I2C,
+  `I2C_NRFX_TRANSFER_TIMEOUT=50`, `MAIN_STACK_SIZE=4096`, littlefs + flash map,
+  `PICOLIBC_IO_FLOAT=y`, `HEAP_MEM_POOL_SIZE=4096`. `app.overlay`: littlefs
+  fstab (`/lfs`, storage_partition @ 0xEC000, 32 KB, automount +
+  format-on-first-mount), PWM2 routing, I2C0 remap to P1.15/P1.13.
+
+## Build setup — PlatformIO (parked since 2026-12-16)
 
 - `platformio.ini`: env `nice_nano_v2`, `platform = nordicnrf52@10.11.0` (pinned),
   `board = nicenano`, `framework = arduino`, `debug_tool = cmsis-dap`,
@@ -114,7 +187,9 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
 - Verified 2026-12-14: fresh full build via wrapper → SUCCESS (~64 s incl. downloads),
   RAM 3.9 % (9724 B), Flash 10.5 % (85408 B). Old global-home flow also works without
   the ICantMakeThings patch anymore (board+variant come from the project).
-- **User instruction: do NOT git commit anything** (changes stay in working tree).
+- ~~User instruction: do NOT git commit anything~~ (Arduino era). Superseded
+  2026-12-15: the user commits after each verified migration step (branch
+  `migrate-to-zephyr`).
 
 ## Board-ecosystem research (2026-12-14)
 
@@ -133,9 +208,17 @@ Low power: every loop ends in `__SEV(); __WFE(); __WFE();` (sleep until interrup
 
 - ~~Button ISR-safety smell~~ fixed in the 2026-12-14 redesign: all four ISRs only set
   a volatile flag; debouncing and dispatch happen in the loop.
-- `impulseReceived` declared `volatile uint32_t` but assigned `false`; RadSens `init()`
-  never called explicitly (constructor handles I²C). `Controller::init()` only stamps
-  the accumulated-dose reset timestamp.
+- `impulseReceived` declared `volatile uint32_t` but assigned `false` (two pulses per
+  loop iteration coalesce); RadSens `init()` never called explicitly (constructor handles
+  I²C) — both preserved verbatim in the Zephyr driver (`src/rad_sens.{h,cpp}`, regs
+  0x03/0x06 only). `Controller::init()` only stamps the accumulated-dose reset timestamp.
+- I²C failure reads as `0.0`, no error state (kept from Arduino).
+- **Do not clear the module** (user's explicit rule): the RadSens driver must NEVER
+  read reg 0x09 (pulse counter).
+- Display flush: every repaint flushes the full 128×64 framebuffer (~92 ms at
+  100 kHz) — same as Arduino; repaints are on-demand (`needUpdateUI()` flag:
+  2 s periodic + button/state changes). Big screen changes show the flush sweep;
+  small changes (digits, cursor) are visually indistinguishable from it.
 - Redesign leftovers (2026-12-14): wake and alarm dose values print their unit
   explicitly ("Пробужд: 100 мкЗв" / "Сигнал: 1 мЗв" — digit-font value + main-font
   unit, same technique as the radiation lines). Alarm presets: [нет, 0.44, 1, 10,
