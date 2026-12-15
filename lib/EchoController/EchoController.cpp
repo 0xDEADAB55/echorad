@@ -14,7 +14,7 @@ namespace EchoController
             {MenuItemKind::Observe, "Набл.: "},
             {MenuItemKind::Reset, "Сброс ->"},
             {MenuItemKind::DoseMenu, "Доза ->"},
-            {MenuItemKind::Beacon, "Bluetooth: "},
+            // {MenuItemKind::Beacon, "Bluetooth: "},
             {MenuItemKind::Wake, "Пробужд: "},
             {MenuItemKind::LevelAlarm, "Трев.уров "},
             {MenuItemKind::Alarm, "Трев.нак "},
