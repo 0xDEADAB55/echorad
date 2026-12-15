@@ -29,3 +29,9 @@ target_include_directories(app PRIVATE
   include
   src
 )
+
+# nRF SDK (MDK) register headers for the battery code (step 5): nrf.h is
+# Zephyr-aware (pulls in the nrfx wrapper's mdk_config.h) and selects the
+# chip from NRF52840_XXAA. The nrfx module wrapper computes MDK_DIR but
+# does not put bsp/stable/mdk on the include path, so add it here.
+zephyr_include_directories(${ZEPHYR_BASE}/../modules/hal/nordic/nrfx/bsp/stable/mdk)

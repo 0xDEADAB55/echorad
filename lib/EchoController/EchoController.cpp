@@ -1,11 +1,13 @@
 #include <EchoController.h>
 #include <math.h>
 #include <zephyr/fs/fs.h> // Step 4: littlefs persistence via the Zephyr FS API
+#include <nrf.h>           // Step 5: nRF SDK registers (Zephyr-aware master header)
+#include <nrf52_erratas.h> // Step 5: errata checks (nrf52_errata_212)
 // Zephyr migration: <InternalFileSystem.h> (Adafruit LittleFS) is replaced by
 // the Zephyr FS API over littlefs (same blob format; the filesystem is
-// mounted at /lfs via the fstab entry in app.overlay). <nrf52_erratas.h>
-// (battery, step 5) is still missing — those call sites stay stubbed and
-// are marked "STEP 5" below.
+// mounted at /lfs via the fstab entry in app.overlay). The Arduino build
+// got the SDK headers via <Arduino.h>; here they are included explicitly
+// (the mdk include path is added in CMakeLists.txt).
 
 namespace EchoController
 {
@@ -165,8 +167,8 @@ namespace EchoController
         {
 
             float batteryVoltage = readBatteryVoltage();
-            // STEP 5 (battery): NRF_POWER->USBREGSTATUS VBUS detect.
-            isBatteryCharging = false;
+            isBatteryCharging = NRF_POWER->USBREGSTATUS &
+                                POWER_USBREGSTATUS_VBUSDETECT_Msk;
             addBatterySample(batteryVoltage);
             lastBatterySample = now;
         }
@@ -1096,13 +1098,62 @@ namespace EchoController
 
     float Controller::readBatteryVoltage()
     {
-        // STEP 5 (battery): raw NRF_SAADC VDDHDIV5 sampling (12-bit, gain
-        // 1/4, internal ref) with the errata-212 workaround, then
-        // vddh = ADC_RANGE_VOLTS * raw * ADC_SCALE_FACTOR / ADC_FULL_SCALE.
-        // The register code is kept verbatim in git history (this file, as of
-        // commit cd7cfd9); it needs the nRF SDK headers (nrf52840.h /
-        // nrf52_erratas.h), which the Zephyr include path does not provide
-        // yet. Returns 0 V until step 5 lands.
-        return 0;
+
+        // The volatile keyword is a type qualifier in C/C++ that tells the compiler a variable's value might change in ways that the compiler cannot detect from the code alone.
+        // Essentially, it says: "Don't optimize access to this variable because its value might change unexpectedly."
+        volatile uint32_t raw_value = 0;
+        // Configure SAADC
+        NRF_SAADC->ENABLE = 1;
+        NRF_SAADC->RESOLUTION = SAADC_RESOLUTION_VAL_12bit;
+
+        NRF_SAADC->CH[0].CONFIG =
+            (SAADC_CH_CONFIG_GAIN_Gain1_4 << SAADC_CH_CONFIG_GAIN_Pos) |
+            (SAADC_CH_CONFIG_MODE_SE << SAADC_CH_CONFIG_MODE_Pos) |
+            (SAADC_CH_CONFIG_REFSEL_Internal << SAADC_CH_CONFIG_REFSEL_Pos);
+
+        NRF_SAADC->CH[0].PSELP = SAADC_CH_PSELP_PSELP_VDDHDIV5;
+        NRF_SAADC->CH[0].PSELN = SAADC_CH_PSELN_PSELN_NC;
+
+        // Sample
+        NRF_SAADC->RESULT.PTR = (uint32_t)&raw_value;
+        NRF_SAADC->RESULT.MAXCNT = 1;
+        NRF_SAADC->TASKS_START = 1;
+        while (!NRF_SAADC->EVENTS_STARTED)
+            ;
+        NRF_SAADC->EVENTS_STARTED = 0;
+        NRF_SAADC->TASKS_SAMPLE = 1;
+        while (!NRF_SAADC->EVENTS_END)
+            ;
+
+        NRF_SAADC->EVENTS_END = 0;
+        NRF_SAADC->TASKS_STOP = 1;
+        while (!NRF_SAADC->EVENTS_STOPPED)
+            ;
+        NRF_SAADC->EVENTS_STOPPED = 0;
+
+        // Errata 212 workaround
+        // https://github.com/NordicPlayground/nRF52-ADC-examples/blob/master/nrfx_saadc_simple_low_power_app_timer_multichannel_oversample/main.c
+        if (nrf52_errata_212())
+        {
+            volatile uint32_t temp1 = *(volatile uint32_t *)0x40007640ul;
+            volatile uint32_t temp2 = *(volatile uint32_t *)0x40007644ul;
+            volatile uint32_t temp3 = *(volatile uint32_t *)0x40007648ul;
+            *(volatile uint32_t *)0x40007FFCul = 0ul;
+            *(volatile uint32_t *)0x40007FFCul;
+            *(volatile uint32_t *)0x40007FFCul = 1ul;
+            *(volatile uint32_t *)0x40007640ul = temp1;
+            *(volatile uint32_t *)0x40007644ul = temp2;
+            *(volatile uint32_t *)0x40007648ul = temp3;
+        }
+
+        NRF_SAADC->ENABLE = 0;
+
+        // Force explicit double-precision calculations
+        double raw_double = (double)raw_value;
+        double step1 = raw_double * ADC_SCALE_FACTOR;
+        double step2 = step1 / ADC_FULL_SCALE;
+        double vddh = ADC_RANGE_VOLTS * step2;
+
+        return (float)vddh;
     }
 }
