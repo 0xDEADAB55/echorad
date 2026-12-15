@@ -1,228 +1,375 @@
-// P0.15 is a built in led, on the nice nano clones from aliexpress it is red.
+// ECHORAD — Zephyr / nRF Connect SDK firmware.
+//
+// Migration step 1: platform layer only.
+// Ported 1:1 from the Arduino firmware — the original is kept in
+// src/main_arduino.cpp for reference. Same structure, same logic, same
+// quirks; only the hardware plumbing differs:
+//
+//   Arduino               -> Zephyr (this port)
+//   pinMode/digitalWrite  -> gpio_pin_configure / gpio_pin_set
+//   digitalRead           -> gpio_pin_get
+//   attachInterrupt       -> gpio callbacks (flag-only, as before)
+//   tone()                -> hardware PWM2 ch0 routed to P0.02 (app.overlay),
+//                            the same peripheral the Arduino core's tone()
+//                            uses (Tone.cpp: NRF_PWM2, channel 0)
+//   millis()              -> (uint32_t)k_uptime_get()  [same 32-bit wrap]
+//   delay()               -> k_sleep()
+//   __SEV/__WFE sleep     -> k_msleep(1) (power optimization is a later phase)
+//   Serial                -> USB CDC ACM console (printk)
+//
+// Not here yet (later migration steps):
+//   - EchoController integration (step 3): onButtonEvent() below is a
+//     temporary console stand-in for controller.onButton()
+//   - persistence (step 4), battery (step 5)
+//   - the display is a mock (lib/display_mock) until the SSD1306 port
+//
+// Step 2 adds the RadSens driver (src/rad_sens.*) with a console smoke
+// readout; step 3 hands the polling over to the controller.
 
-#include <Arduino.h>
-#include "variant.h"
-#include <Wire.h>
+#include <zephyr/kernel.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/pwm.h>
+#include <zephyr/sys/printk.h>
+
 #include <Display.h>
-#include <CG_RadSens.h>
-#include <EchoController.h>
-#include <Adafruit_LittleFS.h>
-#include <InternalFileSystem.h>
+#include "rad_sens.h"
 
-static constexpr uint8_t GEIGER_COUNTER_PIN = PIN_106; // Pin P1.00 for reacting to pulses from the Geiger counter
-static constexpr uint8_t BUZZER_PIN = PIN_002;         // P0.02 on common nice!nano v2 mappings
-static constexpr uint8_t LED_INDICATOR_PIN = PIN_017;  // For indicating a pulse from the Geiger counter
+// --- millis() shim -----------------------------------------------------------
+// Same 32-bit wrap as Arduino's millis() (~49.7 days), so EchoController's
+// existing wrap-handling logic stays valid unchanged.
+static inline uint32_t millis()
+{
+	return (uint32_t)k_uptime_get();
+}
 
-static constexpr uint8_t RED_LED = PIN_015; // Pin P0.15 called "LED".
-// Oled buttons
-static constexpr uint8_t PIN_K1 = PIN_104; // Sound button
-static constexpr uint8_t PIN_K2 = PIN_011; // Light button
-static constexpr uint8_t PIN_K3 = PIN_100; // Unit button
-static constexpr uint8_t PIN_K4 = PIN_024; // Mode button
+// --- hardware specs ---------------------------------------------------------------
+// GPIO ports: the SoC's gpio0/gpio1 devices. Pin numbers are constants here —
+// identical to the Arduino firmware's PIN_xxx constants
+// (vendor/variants/nicenano/variant.h, identity pin map). They used to be DT
+// nodes in app.overlay, but edtlib only emits property macros for nodes that
+// have a binding, so plain port+pin constants are the robust form.
+static const struct device *const GPIO_P0 = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+static const struct device *const GPIO_P1 = DEVICE_DT_GET(DT_NODELABEL(gpio1));
 
-// --- Button input layer -----------------------------------------------------
-// All four button ISRs only set a flag; the loop debounces, classifies
-// short/long press and dispatches to the controller.
+// Pin map (Arduino constant -> physical pin):
+//   K1/Up     PIN_104 -> P1.04      K2/Down    PIN_011 -> P0.11
+//   K3/Select PIN_100 -> P1.00      K4/Switch  PIN_024 -> P0.24
+//   geiger    PIN_106 -> P1.06      indicator  PIN_017 -> P0.17
+//   buzzer    PIN_002 -> P0.02 (PWM2 ch0 — routed in app.overlay)
+static constexpr gpio_pin_t PIN_BTN_UP = 4;         // P1.04
+static constexpr gpio_pin_t PIN_BTN_DOWN = 11;      // P0.11
+static constexpr gpio_pin_t PIN_BTN_SELECT = 0;     // P1.00
+static constexpr gpio_pin_t PIN_BTN_SWITCH = 24;    // P0.24
+static constexpr gpio_pin_t PIN_GEIGER = 6;         // P1.06
+static constexpr gpio_pin_t PIN_LED_INDICATOR = 17; // P0.17
+
+// Buzzer (P0.02 — was PIN_002): hardware PWM2 channel 0, routed to P0.02 in
+// app.overlay — the same peripheral/channel the Arduino core's tone() uses.
+static const struct device *const BUZZER_DEV = DEVICE_DT_GET(DT_NODELABEL(pwm2));
+static constexpr uint8_t BUZZER_PWM_CHANNEL = 0;
+
+// --- button input layer --------------------------------------------------------
+// All four button callbacks only set a flag; the loop debounces, classifies
+// short/long press and dispatches — identical to the Arduino version.
 struct ButtonState
 {
-  uint8_t pin;
-  volatile bool edgeFlag; // Set from ISR
+	const struct device *port;
+	gpio_pin_t pin;
+	volatile bool edgeFlag; // Set from ISR
 
-  // Loop-owned debounce/timing state
-  bool pendingCheck;
-  bool stablePressed;
-  uint32_t lastRawChangeMs;
-  uint32_t pressedAtMs;
-  bool longPressFired;
-
-  explicit ButtonState(uint8_t buttonPin)
-      : pin(buttonPin), edgeFlag(false), pendingCheck(false), stablePressed(false),
-        lastRawChangeMs(0), pressedAtMs(0), longPressFired(false)
-  {
-  }
+	// Loop-owned debounce/timing state
+	bool pendingCheck;
+	bool stablePressed;
+	uint32_t lastRawChangeMs;
+	uint32_t pressedAtMs;
+	bool longPressFired;
 };
 
-ButtonState buttonStates[4] = {
-    ButtonState(PIN_K1),
-    ButtonState(PIN_K2),
-    ButtonState(PIN_K3),
-    ButtonState(PIN_K4),
-};
+static ButtonState buttonStates[4];
 
-// Array index -> logical button (UI redesign mapping)
-const EchoController::ButtonId buttonIds[4] = {
-    EchoController::ButtonId::Up,     // K1 (was sound)
-    EchoController::ButtonId::Down,   // K2 (was light)
-    EchoController::ButtonId::Select, // K3 (was units)
-    EchoController::ButtonId::Switch, // K4 (was mode)
-};
+static void initButton(ButtonState &b, const struct device *port, gpio_pin_t pin)
+{
+	b.port = port;
+	b.pin = pin;
+	b.edgeFlag = false;
+	b.pendingCheck = false;
+	b.stablePressed = false;
+	b.lastRawChangeMs = 0;
+	b.pressedAtMs = 0;
+	b.longPressFired = false;
+}
+
+// Array index -> logical button (UI redesign mapping), as in the Arduino code:
+// K1=Up, K2=Down, K3=Select, K4=Switch.
+static const char *const buttonNames[4] = {"Up", "Down", "Select", "Switch"};
 
 constexpr uint32_t DEBOUNCE_MS = 50;
 constexpr uint32_t LONG_PRESS_MS = 700;
 constexpr uint32_t BLINK_DURATION_MS = 50; // Indicator LED on-time per Geiger pulse
 
 static uint32_t blinkOffAt = 0;
-volatile uint32_t impulseReceived = false;
 
-static uint32_t loops = 0;
+// Quirk #1, ported as-is: uint32_t holding bool values; two pulses inside one
+// loop iteration coalesce into one.
+volatile uint32_t impulseReceived = 0;
 
-void buzz(uint32_t freq, uint32_t durationMs);
-void blink();
-void blinkOff();
-void onGeigerImpulse();
-void sleepUntilInterrupt();
-void updateButton(uint8_t index);
+// --- GPIO callbacks (ISR context: flag-only, like the Arduino ISRs) -------------
+static struct gpio_callback btn_up_cb;
+static struct gpio_callback btn_down_cb;
+static struct gpio_callback btn_select_cb;
+static struct gpio_callback btn_switch_cb;
+static struct gpio_callback geiger_cb;
 
-CG_RadSens radSens(RS_DEFAULT_I2C_ADDRESS);
-EchoController::Controller controller(&radSens, buzz, blink);
-EchoDisplay::Display display(&Wire, &controller);
-
-void setup()
+static void btn_up_isr(const struct device *port, struct gpio_callback *cb,
+		       gpio_port_pins_t pins)
 {
-
-  // Serial for debug
-  Serial.begin(115200);
-
-  // Init led indicator pin
-  pinMode(LED_INDICATOR_PIN, OUTPUT);
-  digitalWrite(LED_INDICATOR_PIN, LOW);
-
-  // Setup oled buttons
-  pinMode(PIN_K1, INPUT_PULLUP);
-  pinMode(PIN_K2, INPUT_PULLUP);
-  pinMode(PIN_K3, INPUT_PULLUP);
-  pinMode(PIN_K4, INPUT_PULLUP);
-
-  // Attach interrupts to buttons for better responsiveness. ISRs only raise a
-  // flag; all debouncing and dispatch happens in the loop (ISR-safe).
-  attachInterrupt(PIN_K1, []() { buttonStates[0].edgeFlag = true; }, CHANGE);
-  attachInterrupt(PIN_K2, []() { buttonStates[1].edgeFlag = true; }, CHANGE);
-  attachInterrupt(PIN_K3, []() { buttonStates[2].edgeFlag = true; }, CHANGE);
-  attachInterrupt(PIN_K4, []() { buttonStates[3].edgeFlag = true; }, CHANGE);
-
-  // Setup i2c and display
-  Wire.setPins(PIN_115, PIN_113); // Set the I2C pins to P1.15 (SDA) and P1.13 (SCL) for the nice!nano v2
-  Wire.setClock(100000);          // Set I2C clock speed to 100 kHz
-  Wire.setTimeout(50);
-  display.init();
-  controller.init();
-
-  // setup geiger counter pulse detection
-  pinMode(GEIGER_COUNTER_PIN, INPUT_PULLUP);
-  attachInterrupt(
-      digitalPinToInterrupt(GEIGER_COUNTER_PIN),
-      onGeigerImpulse,
-      FALLING);
-
-  // Setup buzzer
-  pinMode(BUZZER_PIN, OUTPUT);
+	buttonStates[0].edgeFlag = true;
 }
 
-void loop()
+static void btn_down_isr(const struct device *port, struct gpio_callback *cb,
+			 gpio_port_pins_t pins)
 {
-  loops++;
-  blinkOff();
-  if (impulseReceived)
-  {
-    controller.onGeigerPulseReceived();
-    impulseReceived = false;
-  }
-  for (uint8_t i = 0; i < 4; i++)
-  {
-    updateButton(i);
-  }
-  display.update();
-  controller.tick();
-  // Deep-sleep only when no time-critical audio is scheduled (alarm/wake
-  // beeps need millisecond-accurate tick() calls).
-  if (!controller.isTimingCritical())
-  {
-    sleepUntilInterrupt();
-  }
+	buttonStates[1].edgeFlag = true;
 }
 
-void sleepUntilInterrupt()
+static void btn_select_isr(const struct device *port, struct gpio_callback *cb,
+			   gpio_port_pins_t pins)
 {
-  __SEV();
-  __WFE();
-  __WFE();
+	buttonStates[2].edgeFlag = true;
 }
 
-void buzz(uint32_t freq, uint32_t durationMs)
+static void btn_switch_isr(const struct device *port, struct gpio_callback *cb,
+			   gpio_port_pins_t pins)
 {
-  tone(BUZZER_PIN, freq, durationMs);
+	buttonStates[3].edgeFlag = true;
 }
 
-void onGeigerImpulse()
+static void geiger_isr(const struct device *port, struct gpio_callback *cb,
+		       gpio_port_pins_t pins)
 {
-  impulseReceived = true;
+	impulseReceived = 1;
 }
 
-void blink()
+// --- buzzer ---------------------------------------------------------------------
+static struct k_timer buzz_stop_timer;
+
+static void buzz_stop_isr(struct k_timer *timer)
 {
-  digitalWrite(LED_INDICATOR_PIN, HIGH);
-  blinkOffAt = millis() + BLINK_DURATION_MS;
+	ARG_UNUSED(timer);
+	// Pulse 0 = constant inactive level (silence), like noTone() when the
+	// duration expires. Any period works with pulse 0.
+	pwm_set(BUZZER_DEV, BUZZER_PWM_CHANNEL, PWM_USEC(1000), 0, PWM_POLARITY_NORMAL);
 }
 
-void blinkOff()
+static void buzz(uint32_t freq, uint32_t durationMs)
 {
-  // Turn off LED when its time is up
-  if (blinkOffAt && millis() >= blinkOffAt)
-  {
-    digitalWrite(LED_INDICATOR_PIN, LOW);
-    blinkOffAt = 0;
-  }
+	// Same range guard as the Arduino core's tone() (20..25000 Hz).
+	if (freq < 20 || freq > 25000)
+	{
+		return;
+	}
+
+	// Zephyr 4.4 PWM API: pwm_set() takes period/pulse in nanoseconds.
+	// 50% duty square wave on PWM2 ch0 (-> P0.02), same as tone().
+	const uint32_t periodNs = PWM_USEC(1000000 / freq);
+	pwm_set(BUZZER_DEV, BUZZER_PWM_CHANNEL, periodNs, periodNs / 2,
+		PWM_POLARITY_NORMAL);
+
+	// tone(pin, freq, duration) semantics: auto-stop after the duration.
+	// A new buzz() replaces the in-progress one (single channel).
+	k_timer_start(&buzz_stop_timer, K_MSEC(durationMs), K_NO_WAIT);
 }
 
-void updateButton(uint8_t index)
+// --- indicator LED blink -----------------------------------------------------------
+static void blink()
 {
-  ButtonState &b = buttonStates[index];
+	gpio_pin_set(GPIO_P0, PIN_LED_INDICATOR, 1);
+	blinkOffAt = millis() + BLINK_DURATION_MS;
+}
 
-  if (b.edgeFlag)
-  {
-    b.edgeFlag = false;
-    b.pendingCheck = true;
-    b.lastRawChangeMs = millis();
-  }
+static void blinkOff()
+{
+	// Turn off LED when its time is up
+	if (blinkOffAt && millis() >= blinkOffAt)
+	{
+		gpio_pin_set(GPIO_P0, PIN_LED_INDICATOR, 0);
+		blinkOffAt = 0;
+	}
+}
 
-  if (!b.pendingCheck)
-    return;
+// --- button event dispatch (temporary stand-in; step 3 wires the controller) --------
+static void onButtonEvent(uint8_t index, bool isLongPress)
+{
+	printk("ECHORAD: button %s %s\n", buttonNames[index],
+	       isLongPress ? "LONG" : "SHORT");
+	// Step 3: controller.onButton(ButtonId, isLongPress);
+}
 
-  uint32_t now = millis();
-  if (now - b.lastRawChangeMs < DEBOUNCE_MS)
-    return;
+static void updateButton(uint8_t index)
+{
+	ButtonState &b = buttonStates[index];
 
-  bool pressed = digitalRead(b.pin) == LOW;
+	if (b.edgeFlag)
+	{
+		b.edgeFlag = false;
+		b.pendingCheck = true;
+		b.lastRawChangeMs = millis();
+	}
 
-  // Long press fires while held (fast feedback, like the old light button).
-  if (b.stablePressed && !b.longPressFired && now - b.pressedAtMs >= LONG_PRESS_MS)
-  {
-    b.longPressFired = true;
-    controller.onButton(buttonIds[index], true);
-  }
+	if (!b.pendingCheck)
+		return;
 
-  if (pressed != b.stablePressed)
-  {
-    b.stablePressed = pressed;
+	uint32_t now = millis();
+	if (now - b.lastRawChangeMs < DEBOUNCE_MS)
+		return;
 
-    if (pressed)
-    {
-      b.pressedAtMs = now;
-      b.longPressFired = false;
-    }
-    else
-    {
-      if (!b.longPressFired)
-      {
-        controller.onButton(buttonIds[index], false);
-      }
+	// Pressed = pin LOW (internal pull-up), exactly like digitalRead(pin) == LOW.
+	bool pressed = gpio_pin_get(b.port, b.pin) == 0;
 
-      b.pendingCheck = false;
-    }
-  }
-  else if (!b.stablePressed)
-  {
-    // Bounce settled back to the released state without a stable press.
-    b.pendingCheck = false;
-  }
+	// Long press fires while held (fast feedback, like the old light button).
+	if (b.stablePressed && !b.longPressFired && now - b.pressedAtMs >= LONG_PRESS_MS)
+	{
+		b.longPressFired = true;
+		onButtonEvent(index, true);
+	}
+
+	if (pressed != b.stablePressed)
+	{
+		b.stablePressed = pressed;
+
+		if (pressed)
+		{
+			b.pressedAtMs = now;
+			b.longPressFired = false;
+		}
+		else
+		{
+			if (!b.longPressFired)
+			{
+				onButtonEvent(index, false);
+			}
+
+			b.pendingCheck = false;
+		}
+	}
+	else if (!b.stablePressed)
+	{
+		// Bounce settled back to the released state without a stable press.
+		b.pendingCheck = false;
+	}
+}
+
+// --- mock display --------------------------------------------------------------------
+static EchoDisplay::Display display;
+
+// --- RadSens smoke readout (step 2) ---------------------------------------------------
+// Same 2-second polling period the EchoController uses; step 3 replaces this
+// with controller.tick(). Integer-only formatting (no float printf).
+
+// Roentgen->Sievert factor, same constant as the display (1 R ~= 8.77 mSv).
+static constexpr float R_TO_SV_RATIO = 0.00877f;
+
+static constexpr uint32_t RADSENS_POLL_MS = 2000;
+static uint32_t lastRadSensPollMs = 0;
+
+static void printRadSensRates(RadSens &radSens)
+{
+	const float dynUrH = radSens.getRadIntensyDynamic();
+	const float statUrH = radSens.getRadIntensyStatic();
+
+	// uR/h with one decimal; uSv/h with three decimals.
+	const uint32_t dynR1 = (uint32_t)(dynUrH * 10.0f + 0.5f);
+	const uint32_t statR1 = (uint32_t)(statUrH * 10.0f + 0.5f);
+	const uint32_t dynSv3 = (uint32_t)(dynUrH * R_TO_SV_RATIO * 1000.0f + 0.5f);
+	const uint32_t statSv3 = (uint32_t)(statUrH * R_TO_SV_RATIO * 1000.0f + 0.5f);
+
+	printk("ECHORAD: rad dyn %lu.%lu uR/h (%lu.%03lu uSv/h) | "
+	       "stat %lu.%lu uR/h (%lu.%03lu uSv/h)\n",
+	       (unsigned long)(dynR1 / 10), (unsigned long)(dynR1 % 10),
+	       (unsigned long)(dynSv3 / 1000), (unsigned long)(dynSv3 % 1000),
+	       (unsigned long)(statR1 / 10), (unsigned long)(statR1 % 10),
+	       (unsigned long)(statSv3 / 1000), (unsigned long)(statSv3 % 1000));
+}
+
+int main(void)
+{
+	printk("ECHORAD (Zephyr step 2: platform + RadSens) booting\n");
+
+	display.init();
+
+	// RadSens module on I2C0 (SDA P1.15 / SCL P1.13, address 0x66) — pins
+	// per app.overlay, identical to the Arduino Wire.setPins layout.
+	RadSens radSens(DEVICE_DT_GET(DT_NODELABEL(i2c0)), RS_DEFAULT_I2C_ADDRESS);
+
+	k_timer_init(&buzz_stop_timer, buzz_stop_isr, NULL);
+
+	// Setup OLED buttons: input + pull-up, any-edge interrupt (CHANGE).
+	// Pressed = pin LOW, same as digitalRead(pin) == LOW on Arduino.
+	initButton(buttonStates[0], GPIO_P1, PIN_BTN_UP);
+	initButton(buttonStates[1], GPIO_P0, PIN_BTN_DOWN);
+	initButton(buttonStates[2], GPIO_P1, PIN_BTN_SELECT);
+	initButton(buttonStates[3], GPIO_P0, PIN_BTN_SWITCH);
+
+	gpio_pin_configure(GPIO_P1, PIN_BTN_UP, GPIO_INPUT | GPIO_PULL_UP);
+	gpio_pin_configure(GPIO_P0, PIN_BTN_DOWN, GPIO_INPUT | GPIO_PULL_UP);
+	gpio_pin_configure(GPIO_P1, PIN_BTN_SELECT, GPIO_INPUT | GPIO_PULL_UP);
+	gpio_pin_configure(GPIO_P0, PIN_BTN_SWITCH, GPIO_INPUT | GPIO_PULL_UP);
+
+	gpio_pin_interrupt_configure(GPIO_P1, PIN_BTN_UP, GPIO_INT_EDGE_BOTH);
+	gpio_pin_interrupt_configure(GPIO_P0, PIN_BTN_DOWN, GPIO_INT_EDGE_BOTH);
+	gpio_pin_interrupt_configure(GPIO_P1, PIN_BTN_SELECT, GPIO_INT_EDGE_BOTH);
+	gpio_pin_interrupt_configure(GPIO_P0, PIN_BTN_SWITCH, GPIO_INT_EDGE_BOTH);
+
+	gpio_init_callback(&btn_up_cb, btn_up_isr, BIT(PIN_BTN_UP));
+	gpio_add_callback(GPIO_P1, &btn_up_cb);
+	gpio_init_callback(&btn_down_cb, btn_down_isr, BIT(PIN_BTN_DOWN));
+	gpio_add_callback(GPIO_P0, &btn_down_cb);
+	gpio_init_callback(&btn_select_cb, btn_select_isr, BIT(PIN_BTN_SELECT));
+	gpio_add_callback(GPIO_P1, &btn_select_cb);
+	gpio_init_callback(&btn_switch_cb, btn_switch_isr, BIT(PIN_BTN_SWITCH));
+	gpio_add_callback(GPIO_P0, &btn_switch_cb);
+
+	// Setup indicator LED
+	gpio_pin_configure(GPIO_P0, PIN_LED_INDICATOR, GPIO_OUTPUT);
+	gpio_pin_set(GPIO_P0, PIN_LED_INDICATOR, 0);
+
+	// Setup geiger counter pulse detection: falling edge, pull-up.
+	gpio_pin_configure(GPIO_P1, PIN_GEIGER, GPIO_INPUT | GPIO_PULL_UP);
+	gpio_pin_interrupt_configure(GPIO_P1, PIN_GEIGER, GPIO_INT_EDGE_FALLING);
+	gpio_init_callback(&geiger_cb, geiger_isr, BIT(PIN_GEIGER));
+	gpio_add_callback(GPIO_P1, &geiger_cb);
+
+	printk("ECHORAD: ready - press buttons, console shows events\n");
+
+	while (1)
+	{
+		blinkOff();
+		if (impulseReceived)
+		{
+			// Step 3: controller.onGeigerPulseReceived() (click sound +
+			// blink). For now just the LED blink part, as in the Arduino
+			// loop (onGeigerPulseReceived() ends with blinkCallback()).
+			impulseReceived = 0;
+			blink();
+		}
+		for (uint8_t i = 0; i < 4; i++)
+		{
+			updateButton(i);
+		}
+		display.update();
+		// Step 2 smoke: poll RadSens with the controller's 2 s period;
+		// step 3 moves this inside controller.tick().
+		uint32_t nowMs = millis();
+		if (nowMs - lastRadSensPollMs >= RADSENS_POLL_MS)
+		{
+			lastRadSensPollMs = nowMs;
+			printRadSensRates(radSens);
+		}
+		// controller.tick();  // step 3
+		// Sleep until the next pass. Was __SEV()/__WFE() on Arduino; Zephyr's
+		// idle thread does the real WFE. Power optimization is a later phase.
+		k_msleep(1);
+	}
+
+	return 0;
 }

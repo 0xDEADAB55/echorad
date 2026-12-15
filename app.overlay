@@ -1,0 +1,67 @@
+/*
+ * ECHORAD application overlay — Pro Micro / nice!nano nRF52840 clone.
+ *
+ * Board target: promicro_nrf52840/nrf52840/uf2 (nRF Connect SDK 3.4.3)
+ *
+ * This overlay carries only what the devicetree has to express: the buzzer
+ * PWM routing and the I2C0 pin override. The GPIO pins (buttons, geiger
+ * input, indicator LED) are plain port+pin constants in src/main.cpp —
+ * edtlib only emits property macros for nodes that have a binding, so
+ * custom gpios nodes would need a binding file for no benefit.
+ *
+ * Pin map — identical to the Arduino firmware (see src/main_arduino.cpp):
+ *
+ *   P0.02   buzzer             PWM2 channel 0, routed here via pinctrl
+ *                             (the Arduino core's tone() uses PWM2 the same way)
+ *   P0.11   button K2 "Down"         (main.cpp: PIN_BTN_DOWN)
+ *   P0.15   red LED            = led0 (board default; unused in firmware)
+ *   P0.17   pulse indicator LED      (main.cpp: PIN_LED_INDICATOR)
+ *   P0.24   button K4 "Switch"       (main.cpp: PIN_BTN_SWITCH)
+ *   P1.00   button K3 "Select"       (main.cpp: PIN_BTN_SELECT)
+ *   P1.04   button K1 "Up"           (main.cpp: PIN_BTN_UP)
+ *   P1.06   Geiger pulse input       (main.cpp: PIN_GEIGER, falling edge)
+ *   P1.13   I2C SCL            OLED (0x3C) + RadSens (0x66) bus
+ *   P1.15   I2C SDA
+ *
+ * NOTE: the board's default I2C0 pins (SDA P1.00 / SCL P0.11) collide with
+ * the Select/Down buttons, so I2C is moved to P1.15/P1.13 — exactly what
+ * Wire.setPins(PIN_115, PIN_113) did on Arduino.
+ */
+
+#include <zephyr/dt-bindings/pinctrl/nrf-pinctrl.h>
+
+/* Buzzer: PWM2 channel 0 -> P0.02, like the Arduino core's tone()
+   (NRF_PWM2, channel 0 via nrf_pwm_pins_set). */
+&pwm2 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&buzzer_pwm_default>;
+};
+
+/* I2C0 on the OLED/RadSens connector pins (SDA P1.15 / SCL P1.13) — the
+   exact layout of the Arduino firmware (Wire.setPins(PIN_115, PIN_113)),
+   100 kHz. This overrides the Zephyr board's default pinctrl, which puts
+   I2C on P1.00/P0.11 — the Select/Down button pins — and never matched
+   this hardware. The sleep-state pinctrl is overridden too, so runtime
+   power management can't move the bus back onto the buttons. */
+&i2c0 {
+	status = "okay";
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c0_echorad>;
+	pinctrl-1 = <&i2c0_echorad>;
+};
+
+&pinctrl {
+	buzzer_pwm_default: buzzer_pwm_default {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 0, 2)>;
+		};
+	};
+
+	i2c0_echorad: i2c0_echorad {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SDA, 1, 15)>,
+				<NRF_PSEL(TWIM_SCL, 1, 13)>;
+		};
+	};
+};
