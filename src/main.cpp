@@ -18,7 +18,6 @@
 //   Serial                -> USB CDC ACM console (printk)
 //
 // Not here yet (later migration steps):
-//   - persistence (step 4): the controller's LittleFS call sites are stubbed
 //   - battery (step 5): readBatteryVoltage() + USB charging detect stubbed
 //   - the display is a console-dump mock (lib/display_mock) until the
 //     SSD1306 port (step 6)

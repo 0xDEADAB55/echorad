@@ -30,6 +30,29 @@
 
 #include <zephyr/dt-bindings/pinctrl/nrf-pinctrl.h>
 
+/* Step 4: littlefs for settings/dose persistence, on the board's Storage
+   partition (0xEC000, 32 KB — UF2 memory map, see
+   nrf52840_partition_uf2_sdv6.dtsi). Mounted automatically at boot; the
+   first mount formats the partition (the littlefs glue does it when the
+   mount fails). Geometry values mirror the CONFIG_FS_LITTLEFS_* defaults. */
+/ {
+	fstab {
+		compatible = "zephyr,fstab";
+
+		lfs_storage: lfs_storage {
+			compatible = "zephyr,fstab,littlefs";
+			mount-point = "/lfs";
+			partition = <&storage_partition>;
+			automount;
+			read-size = <16>;
+			prog-size = <16>;
+			cache-size = <64>;
+			lookahead-size = <32>;
+			block-cycles = <512>;
+		};
+	};
+};
+
 /* Buzzer: PWM2 channel 0 -> P0.02, like the Arduino core's tone()
    (NRF_PWM2, channel 0 via nrf_pwm_pins_set). */
 &pwm2 {

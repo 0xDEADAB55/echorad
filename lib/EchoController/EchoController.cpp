@@ -1,9 +1,11 @@
 #include <EchoController.h>
 #include <math.h>
-// Zephyr migration: <InternalFileSystem.h> (Adafruit LittleFS) and
-// <nrf52_erratas.h> are not available yet — the persistence call sites are
-// stubbed for step 4 (LVFS) and the battery ones for step 5 (raw SAADC +
-// SDK headers). Each stub is marked "STEP 4"/"STEP 5" below.
+#include <zephyr/fs/fs.h> // Step 4: littlefs persistence via the Zephyr FS API
+// Zephyr migration: <InternalFileSystem.h> (Adafruit LittleFS) is replaced by
+// the Zephyr FS API over littlefs (same blob format; the filesystem is
+// mounted at /lfs via the fstab entry in app.overlay). <nrf52_erratas.h>
+// (battery, step 5) is still missing — those call sites stay stubbed and
+// are marked "STEP 5" below.
 
 namespace EchoController
 {
@@ -79,7 +81,8 @@ namespace EchoController
         // menu exit; read at boot. Bump SETTINGS_VERSION when the blob layout
         // changes. Thresholds are stored as values (not preset indices), so
         // editing the preset lists can never scramble a saved configuration.
-        constexpr char SETTINGS_PATH[] = "/echorad.cfg";
+        // Mounted at /lfs (app.overlay fstab entry).
+        constexpr char SETTINGS_PATH[] = "/lfs/echorad.cfg";
         constexpr uint32_t SETTINGS_MAGIC = 0x45434831ul; // "ECH1"
         constexpr uint8_t SETTINGS_VERSION = 2;
 
@@ -115,7 +118,7 @@ namespace EchoController
         // Persisted accumulated dose — separate file, written only when the
         // unsaved dose grows by at least DOSE_SAVE_DELTA (never at boot).
         // "Сброс дозы" forces an immediate save so the zero survives reboot.
-        constexpr char DOSE_PATH[] = "/echorad.dose";
+        constexpr char DOSE_PATH[] = "/lfs/echorad.dose";
         constexpr uint32_t DOSE_MAGIC = 0x45434832ul; // "ECH2"
         constexpr uint8_t DOSE_VERSION = 1;
         constexpr float DOSE_SAVE_DELTA = 10.0f; // µSv since the last save
@@ -133,7 +136,9 @@ namespace EchoController
     {
         accumulatedSinceMs = millis();
         lastActivityMs = millis();
-        // STEP 4 (persistence): InternalFS.begin() with the LVFS port.
+        // Step 4: littlefs is mounted at boot via the fstab entry in
+        // app.overlay (automount) — no explicit mount here (the Arduino
+        // InternalFS.begin() equivalent).
         loadSettings();
         loadDose();
     }
@@ -434,7 +439,8 @@ namespace EchoController
     {
         // Wipe both persisted files and restore the compiled defaults in RAM
         // (maintenance/debug action; the files are NOT rewritten here).
-        // STEP 4 (persistence): wipe the LVFS files here.
+        fs_unlink(SETTINGS_PATH);
+        fs_unlink(DOSE_PATH);
 
         isUsingMicroSieverts = false; // member-initializer defaults
         soundMode = SoundMode::Beep;
@@ -463,33 +469,99 @@ namespace EchoController
 
     void Controller::loadSettings()
     {
-        // STEP 4 (persistence): read /echorad.cfg (SettingsBlob) via LVFS,
-        // validate magic/version, and apply it (thresholds resolved against
-        // the preset lists via findPresetIndex). Until then the controller
-        // keeps its compiled-in defaults — the same state as a first boot or
-        // a corrupt file on Arduino.
+        struct fs_dirent entry;
+        if (fs_stat(SETTINGS_PATH, &entry) != 0)
+            return; // First boot: keep the compiled defaults
+
+        struct fs_file_t file;
+        fs_file_t_init(&file);
+        if (fs_open(&file, SETTINGS_PATH, FS_O_READ) != 0)
+            return;
+
+        SettingsBlob blob;
+        const int got = fs_read(&file, &blob, sizeof(blob));
+        fs_close(&file);
+        if (got != (int)sizeof(blob) || blob.magic != SETTINGS_MAGIC ||
+            blob.version != SETTINGS_VERSION)
+            return; // Corrupt or incompatible file: keep defaults
+
+        isUsingMicroSieverts = blob.units != 0;
+        if (blob.sound < (uint8_t)SoundMode::_Count)
+            soundMode = (SoundMode)blob.sound;
+        isLightOn = blob.light != 0;
+        isModeStatic = blob.observe != 0;
+        beaconEnabled = blob.beacon != 0;
+        // Thresholds arrive as values; resolve them against the current preset
+        // lists. A value no longer listed (preset removed) falls back to 0.
+        wakePresetIndex = findPresetIndex(WAKE_PRESETS, WAKE_PRESET_COUNT, blob.wakeSv);
+        levelPresetIndex = findPresetIndex(LEVEL_ALARM_PRESETS, LEVEL_ALARM_PRESET_COUNT, blob.levelSv);
+        alarmPresetIndex = findPresetIndex(ALARM_PRESETS, ALARM_PRESET_COUNT, blob.alarmSv);
+        if (blob.autoOffIdx < AUTO_OFF_COUNT)
+            autoOffIndex = blob.autoOffIdx;
     }
 
     void Controller::saveSettings()
     {
-        // STEP 4 (persistence): write the SettingsBlob to /echorad.cfg via
-        // LVFS (rewind+truncate so each save rewrites instead of appending).
+        SettingsBlob blob = {
+            SETTINGS_MAGIC, SETTINGS_VERSION,
+            (uint8_t)(isUsingMicroSieverts ? 1 : 0), (uint8_t)soundMode,
+            (uint8_t)(isLightOn ? 1 : 0), (uint8_t)(isModeStatic ? 1 : 0),
+            (uint8_t)(beaconEnabled ? 1 : 0),
+            getWakeThresholdSv(), getLevelAlarmThresholdSv(), getAlarmThresholdSv(),
+            autoOffIndex};
+
+        struct fs_file_t file;
+        fs_file_t_init(&file);
+        // FS_O_TRUNC rewrites the file on every save (the Arduino code did
+        // seek(0)+truncate(0) after FILE_O_WRITE opened at END).
+        if (fs_open(&file, SETTINGS_PATH, FS_O_WRITE | FS_O_CREATE | FS_O_TRUNC) != 0)
+            return;
+        fs_write(&file, (const uint8_t *)&blob, sizeof(blob));
+        fs_close(&file);
     }
 
     // --- Dose persistence (separate file; delta-triggered) ---
 
     void Controller::loadDose()
     {
-        // STEP 4 (persistence): read /echorad.dose (DoseBlob) via LVFS and
-        // restore the accumulated dose + "since reset" clock. Until then the
-        // dose starts from zero (first-boot state).
+        struct fs_dirent entry;
+        if (fs_stat(DOSE_PATH, &entry) != 0)
+            return; // First boot: start from zero
+
+        struct fs_file_t file;
+        fs_file_t_init(&file);
+        if (fs_open(&file, DOSE_PATH, FS_O_READ) != 0)
+            return;
+
+        DoseBlob blob;
+        const int got = fs_read(&file, &blob, sizeof(blob));
+        fs_close(&file);
+        if (got != (int)sizeof(blob) || blob.magic != DOSE_MAGIC ||
+            blob.version != DOSE_VERSION)
+            return; // Corrupt or incompatible: start from zero
+
+        accumulatedDoseSv = blob.doseSv;
+        doseSavedSv = blob.doseSv;
+        // Restore the "since reset" clock. millis() wraps at ~49.7 days, so clamp
+        // the stored value to keep the difference arithmetic valid.
+        const uint32_t sinceMs =
+            blob.sinceSec > 4294967ul ? 4294967000ul : blob.sinceSec * 1000;
+        accumulatedSinceMs = millis() - sinceMs;
     }
 
     void Controller::saveDose()
     {
-        // STEP 4 (persistence): write the DoseBlob to /echorad.dose via LVFS
-        // and update doseSavedSv. Until then this is a no-op (the delta
-        // trigger just re-evaluates harmlessly).
+        DoseBlob blob = {
+            DOSE_MAGIC, DOSE_VERSION, accumulatedDoseSv,
+            (uint32_t)((millis() - accumulatedSinceMs) / 1000)};
+
+        struct fs_file_t file;
+        fs_file_t_init(&file);
+        if (fs_open(&file, DOSE_PATH, FS_O_WRITE | FS_O_CREATE | FS_O_TRUNC) != 0)
+            return;
+        fs_write(&file, (const uint8_t *)&blob, sizeof(blob));
+        fs_close(&file);
+        doseSavedSv = accumulatedDoseSv;
     }
 
     // --- Alarm / wake engine ---
