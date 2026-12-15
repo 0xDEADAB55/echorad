@@ -1,21 +1,28 @@
 #pragma once
 
-#include <zephyr/kernel.h>
+#include <EchoController.h>
 
 namespace EchoDisplay
 {
-    // Mock display for the migration period (steps 1-2): same public surface
-    // as the real EchoDisplay::Display (lib/Display), but renders nothing —
-    // it only logs to the console. The real SSD1306/GFX backend is ported in
-    // a later step; the old Arduino display files stay in lib/ for reference.
+    // Console-dump mock display for the migration period (steps 3-5): the
+    // public surface the real EchoDisplay::Display (lib/Display) exposes to
+    // main, but instead of rendering to the SSD1306 it prints the
+    // controller's UI state to the console whenever the controller flags a
+    // UI change. The real SSD1306/GFX backend is ported in step 6; the old
+    // Arduino display files stay in lib/Display for reference.
     class Display
     {
     public:
-        Display() = default;
+        explicit Display(EchoController::Controller *controller) : controller(controller) {}
 
         void init();
         void update();
         void turnOn();
         void turnOff();
+
+    private:
+        void dumpState();
+
+        EchoController::Controller *controller{0};
     };
 }

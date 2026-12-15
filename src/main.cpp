@@ -18,13 +18,10 @@
 //   Serial                -> USB CDC ACM console (printk)
 //
 // Not here yet (later migration steps):
-//   - EchoController integration (step 3): onButtonEvent() below is a
-//     temporary console stand-in for controller.onButton()
-//   - persistence (step 4), battery (step 5)
-//   - the display is a mock (lib/display_mock) until the SSD1306 port
-//
-// Step 2 adds the RadSens driver (src/rad_sens.*) with a console smoke
-// readout; step 3 hands the polling over to the controller.
+//   - persistence (step 4): the controller's LittleFS call sites are stubbed
+//   - battery (step 5): readBatteryVoltage() + USB charging detect stubbed
+//   - the display is a console-dump mock (lib/display_mock) until the
+//     SSD1306 port (step 6)
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
@@ -32,12 +29,16 @@
 #include <zephyr/sys/printk.h>
 
 #include <Display.h>
+#include <EchoController.h>
+#include <echorad_platform.h>
 #include "rad_sens.h"
 
 // --- millis() shim -----------------------------------------------------------
 // Same 32-bit wrap as Arduino's millis() (~49.7 days), so EchoController's
 // existing wrap-handling logic stays valid unchanged.
-static inline uint32_t millis()
+// Declared in include/echorad_platform.h (the Arduino.h seam for the
+// controller); non-static so EchoController.cpp links against it.
+uint32_t millis()
 {
 	return (uint32_t)k_uptime_get();
 }
@@ -99,9 +100,20 @@ static void initButton(ButtonState &b, const struct device *port, gpio_pin_t pin
 	b.longPressFired = false;
 }
 
+// --- controller wiring (step 3) -------------------------------------------------------
+// The controller is constructed in main() (function scope, so nothing depends
+// on static-init order); button dispatch below reaches it through this
+// pointer, mirroring the Arduino main's global controller.
+static EchoController::Controller *gController = nullptr;
+
 // Array index -> logical button (UI redesign mapping), as in the Arduino code:
 // K1=Up, K2=Down, K3=Select, K4=Switch.
-static const char *const buttonNames[4] = {"Up", "Down", "Select", "Switch"};
+static const EchoController::ButtonId buttonIds[4] = {
+	EchoController::ButtonId::Up,     // K1 (was sound)
+	EchoController::ButtonId::Down,   // K2 (was light)
+	EchoController::ButtonId::Select, // K3 (was units)
+	EchoController::ButtonId::Switch, // K4 (was mode)
+};
 
 constexpr uint32_t DEBOUNCE_MS = 50;
 constexpr uint32_t LONG_PRESS_MS = 700;
@@ -197,14 +209,13 @@ static void blinkOff()
 	}
 }
 
-// --- button event dispatch (temporary stand-in; step 3 wires the controller) --------
+// --- button event dispatch (step 3: into the controller UI state machine)
+// Debounce/short-long classification happens above (platform layer); the
+// dispatch itself is the same as the Arduino main.
 static void onButtonEvent(uint8_t index, bool isLongPress)
 {
-	printk("ECHORAD: button %s %s\n", buttonNames[index],
-	       isLongPress ? "LONG" : "SHORT");
-	// Step 3: controller.onButton(ButtonId, isLongPress);
+	gController->onButton(buttonIds[index], isLongPress);
 }
-
 static void updateButton(uint8_t index)
 {
 	ButtonState &b = buttonStates[index];
@@ -259,47 +270,22 @@ static void updateButton(uint8_t index)
 	}
 }
 
-// --- mock display --------------------------------------------------------------------
-static EchoDisplay::Display display;
-
-// --- RadSens smoke readout (step 2) ---------------------------------------------------
-// Same 2-second polling period the EchoController uses; step 3 replaces this
-// with controller.tick(). Integer-only formatting (no float printf).
-
-// Roentgen->Sievert factor, same constant as the display (1 R ~= 8.77 mSv).
-static constexpr float R_TO_SV_RATIO = 0.00877f;
-
-static constexpr uint32_t RADSENS_POLL_MS = 2000;
-static uint32_t lastRadSensPollMs = 0;
-
-static void printRadSensRates(RadSens &radSens)
-{
-	const float dynUrH = radSens.getRadIntensyDynamic();
-	const float statUrH = radSens.getRadIntensyStatic();
-
-	// uR/h with one decimal; uSv/h with three decimals.
-	const uint32_t dynR1 = (uint32_t)(dynUrH * 10.0f + 0.5f);
-	const uint32_t statR1 = (uint32_t)(statUrH * 10.0f + 0.5f);
-	const uint32_t dynSv3 = (uint32_t)(dynUrH * R_TO_SV_RATIO * 1000.0f + 0.5f);
-	const uint32_t statSv3 = (uint32_t)(statUrH * R_TO_SV_RATIO * 1000.0f + 0.5f);
-
-	printk("ECHORAD: rad dyn %lu.%lu uR/h (%lu.%03lu uSv/h) | "
-	       "stat %lu.%lu uR/h (%lu.%03lu uSv/h)\n",
-	       (unsigned long)(dynR1 / 10), (unsigned long)(dynR1 % 10),
-	       (unsigned long)(dynSv3 / 1000), (unsigned long)(dynSv3 % 1000),
-	       (unsigned long)(statR1 / 10), (unsigned long)(statR1 % 10),
-	       (unsigned long)(statSv3 / 1000), (unsigned long)(statSv3 % 1000));
-}
-
 int main(void)
 {
-	printk("ECHORAD (Zephyr step 2: platform + RadSens) booting\n");
-
-	display.init();
+	printk("ECHORAD (Zephyr step 3: platform + controller) booting\n");
 
 	// RadSens module on I2C0 (SDA P1.15 / SCL P1.13, address 0x66) — pins
 	// per app.overlay, identical to the Arduino Wire.setPins layout.
 	RadSens radSens(DEVICE_DT_GET(DT_NODELABEL(i2c0)), RS_DEFAULT_I2C_ADDRESS);
+
+	// Same wiring as the Arduino main: the controller takes the sensor + the
+	// buzz/blink callbacks; the display pulls UI state from the controller.
+	EchoController::Controller controller(&radSens, buzz, blink);
+	EchoDisplay::Display display(&controller);
+	gController = &controller;
+
+	display.init();
+	controller.init();
 
 	k_timer_init(&buzz_stop_timer, buzz_stop_isr, NULL);
 
@@ -346,28 +332,22 @@ int main(void)
 		blinkOff();
 		if (impulseReceived)
 		{
-			// Step 3: controller.onGeigerPulseReceived() (click sound +
-			// blink). For now just the LED blink part, as in the Arduino
-			// loop (onGeigerPulseReceived() ends with blinkCallback()).
+			// Same as the Arduino loop: the controller handles the pulse
+			// (sound-mode click/beep + blinkCallback()).
 			impulseReceived = 0;
-			blink();
+			controller.onGeigerPulseReceived();
 		}
 		for (uint8_t i = 0; i < 4; i++)
 		{
 			updateButton(i);
 		}
 		display.update();
-		// Step 2 smoke: poll RadSens with the controller's 2 s period;
-		// step 3 moves this inside controller.tick().
-		uint32_t nowMs = millis();
-		if (nowMs - lastRadSensPollMs >= RADSENS_POLL_MS)
-		{
-			lastRadSensPollMs = nowMs;
-			printRadSensRates(radSens);
-		}
-		// controller.tick();  // step 3
+		controller.tick();
 		// Sleep until the next pass. Was __SEV()/__WFE() on Arduino; Zephyr's
 		// idle thread does the real WFE. Power optimization is a later phase.
+		// (Arduino skipped the sleep while isTimingCritical(); with the
+		// shallow k_msleep(1) the 1 ms cadence keeps beep edges accurate,
+		// so the gate is not needed here.)
 		k_msleep(1);
 	}
 

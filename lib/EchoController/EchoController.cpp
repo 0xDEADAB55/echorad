@@ -1,7 +1,9 @@
 #include <EchoController.h>
 #include <math.h>
-#include <nrf52_erratas.h>
-#include <InternalFileSystem.h> // LittleFS on internal flash (settings persistence)
+// Zephyr migration: <InternalFileSystem.h> (Adafruit LittleFS) and
+// <nrf52_erratas.h> are not available yet — the persistence call sites are
+// stubbed for step 4 (LVFS) and the battery ones for step 5 (raw SAADC +
+// SDK headers). Each stub is marked "STEP 4"/"STEP 5" below.
 
 namespace EchoController
 {
@@ -131,7 +133,7 @@ namespace EchoController
     {
         accumulatedSinceMs = millis();
         lastActivityMs = millis();
-        InternalFS.begin();
+        // STEP 4 (persistence): InternalFS.begin() with the LVFS port.
         loadSettings();
         loadDose();
     }
@@ -158,8 +160,8 @@ namespace EchoController
         {
 
             float batteryVoltage = readBatteryVoltage();
-            isBatteryCharging = NRF_POWER->USBREGSTATUS &
-                                POWER_USBREGSTATUS_VBUSDETECT_Msk;
+            // STEP 5 (battery): NRF_POWER->USBREGSTATUS VBUS detect.
+            isBatteryCharging = false;
             addBatterySample(batteryVoltage);
             lastBatterySample = now;
         }
@@ -432,8 +434,7 @@ namespace EchoController
     {
         // Wipe both persisted files and restore the compiled defaults in RAM
         // (maintenance/debug action; the files are NOT rewritten here).
-        InternalFS.remove(SETTINGS_PATH);
-        InternalFS.remove(DOSE_PATH);
+        // STEP 4 (persistence): wipe the LVFS files here.
 
         isUsingMicroSieverts = false; // member-initializer defaults
         soundMode = SoundMode::Beep;
@@ -462,102 +463,33 @@ namespace EchoController
 
     void Controller::loadSettings()
     {
-        if (!InternalFS.exists(SETTINGS_PATH))
-            return; // First boot: keep the compiled defaults
-
-        Adafruit_LittleFS_Namespace::File file =
-            InternalFS.open(SETTINGS_PATH, Adafruit_LittleFS_Namespace::FILE_O_READ);
-        if (!file)
-            return;
-
-        SettingsBlob blob;
-        const int got = file.read(&blob, sizeof(blob));
-        file.close();
-        if (got != (int)sizeof(blob) || blob.magic != SETTINGS_MAGIC ||
-            blob.version != SETTINGS_VERSION)
-            return; // Corrupt or incompatible file: keep defaults
-
-        isUsingMicroSieverts = blob.units != 0;
-        if (blob.sound < (uint8_t)SoundMode::_Count)
-            soundMode = (SoundMode)blob.sound;
-        isLightOn = blob.light != 0;
-        isModeStatic = blob.observe != 0;
-        beaconEnabled = blob.beacon != 0;
-        // Thresholds arrive as values; resolve them against the current preset
-        // lists. A value no longer listed (preset removed) falls back to 0.
-        wakePresetIndex = findPresetIndex(WAKE_PRESETS, WAKE_PRESET_COUNT, blob.wakeSv);
-        levelPresetIndex = findPresetIndex(LEVEL_ALARM_PRESETS, LEVEL_ALARM_PRESET_COUNT, blob.levelSv);
-        alarmPresetIndex = findPresetIndex(ALARM_PRESETS, ALARM_PRESET_COUNT, blob.alarmSv);
-        if (blob.autoOffIdx < AUTO_OFF_COUNT)
-            autoOffIndex = blob.autoOffIdx;
+        // STEP 4 (persistence): read /echorad.cfg (SettingsBlob) via LVFS,
+        // validate magic/version, and apply it (thresholds resolved against
+        // the preset lists via findPresetIndex). Until then the controller
+        // keeps its compiled-in defaults — the same state as a first boot or
+        // a corrupt file on Arduino.
     }
 
     void Controller::saveSettings()
     {
-        SettingsBlob blob = {
-            SETTINGS_MAGIC, SETTINGS_VERSION,
-            (uint8_t)(isUsingMicroSieverts ? 1 : 0), (uint8_t)soundMode,
-            (uint8_t)(isLightOn ? 1 : 0), (uint8_t)(isModeStatic ? 1 : 0),
-            (uint8_t)(beaconEnabled ? 1 : 0),
-            getWakeThresholdSv(), getLevelAlarmThresholdSv(), getAlarmThresholdSv(),
-            autoOffIndex};
-
-        Adafruit_LittleFS_Namespace::File file =
-            InternalFS.open(SETTINGS_PATH, Adafruit_LittleFS_Namespace::FILE_O_WRITE);
-        if (!file)
-            return;
-        // FILE_O_WRITE opens RDWR|CREAT at END *without* truncating — rewind
-        // and cut so each save rewrites the file instead of appending to it
-        // (appending made every load read the oldest bytes).
-        file.seek(0);
-        file.truncate(0);
-        file.write((const uint8_t *)&blob, sizeof(blob));
-        file.close();
+        // STEP 4 (persistence): write the SettingsBlob to /echorad.cfg via
+        // LVFS (rewind+truncate so each save rewrites instead of appending).
     }
 
     // --- Dose persistence (separate file; delta-triggered) ---
 
     void Controller::loadDose()
     {
-        if (!InternalFS.exists(DOSE_PATH))
-            return; // First boot: start from zero
-
-        Adafruit_LittleFS_Namespace::File file =
-            InternalFS.open(DOSE_PATH, Adafruit_LittleFS_Namespace::FILE_O_READ);
-        if (!file)
-            return;
-
-        DoseBlob blob;
-        const int got = file.read(&blob, sizeof(blob));
-        file.close();
-        if (got != (int)sizeof(blob) || blob.magic != DOSE_MAGIC ||
-            blob.version != DOSE_VERSION)
-            return; // Corrupt or incompatible: start from zero
-
-        accumulatedDoseSv = blob.doseSv;
-        doseSavedSv = blob.doseSv;
-        // Restore the "since reset" clock. millis() wraps at ~49.7 days, so clamp
-        // the stored value to keep the difference arithmetic valid.
-        const uint32_t sinceMs =
-            blob.sinceSec > 4294967ul ? 4294967000ul : blob.sinceSec * 1000;
-        accumulatedSinceMs = millis() - sinceMs;
+        // STEP 4 (persistence): read /echorad.dose (DoseBlob) via LVFS and
+        // restore the accumulated dose + "since reset" clock. Until then the
+        // dose starts from zero (first-boot state).
     }
 
     void Controller::saveDose()
     {
-        DoseBlob blob = {
-            DOSE_MAGIC, DOSE_VERSION, accumulatedDoseSv,
-            (uint32_t)((millis() - accumulatedSinceMs) / 1000)};
-
-        Adafruit_LittleFS_Namespace::File file =
-            InternalFS.open(DOSE_PATH, Adafruit_LittleFS_Namespace::FILE_O_WRITE);
-        if (!file)
-            return;
-        file.seek(0); // see saveSettings: FILE_O_WRITE appends otherwise
-        file.truncate(0);
-        file.write((const uint8_t *)&blob, sizeof(blob));
-        file.close();
-        doseSavedSv = accumulatedDoseSv;
+        // STEP 4 (persistence): write the DoseBlob to /echorad.dose via LVFS
+        // and update doseSavedSv. Until then this is a no-op (the delta
+        // trigger just re-evaluates harmlessly).
     }
 
     // --- Alarm / wake engine ---
@@ -1092,62 +1024,13 @@ namespace EchoController
 
     float Controller::readBatteryVoltage()
     {
-
-        // The volatile keyword is a type qualifier in C/C++ that tells the compiler a variable's value might change in ways that the compiler cannot detect from the code alone.
-        // Essentially, it says: "Don't optimize access to this variable because its value might change unexpectedly."
-        volatile uint32_t raw_value = 0;
-        // Configure SAADC
-        NRF_SAADC->ENABLE = 1;
-        NRF_SAADC->RESOLUTION = SAADC_RESOLUTION_VAL_12bit;
-
-        NRF_SAADC->CH[0].CONFIG =
-            (SAADC_CH_CONFIG_GAIN_Gain1_4 << SAADC_CH_CONFIG_GAIN_Pos) |
-            (SAADC_CH_CONFIG_MODE_SE << SAADC_CH_CONFIG_MODE_Pos) |
-            (SAADC_CH_CONFIG_REFSEL_Internal << SAADC_CH_CONFIG_REFSEL_Pos);
-
-        NRF_SAADC->CH[0].PSELP = SAADC_CH_PSELP_PSELP_VDDHDIV5;
-        NRF_SAADC->CH[0].PSELN = SAADC_CH_PSELN_PSELN_NC;
-
-        // Sample
-        NRF_SAADC->RESULT.PTR = (uint32_t)&raw_value;
-        NRF_SAADC->RESULT.MAXCNT = 1;
-        NRF_SAADC->TASKS_START = 1;
-        while (!NRF_SAADC->EVENTS_STARTED)
-            ;
-        NRF_SAADC->EVENTS_STARTED = 0;
-        NRF_SAADC->TASKS_SAMPLE = 1;
-        while (!NRF_SAADC->EVENTS_END)
-            ;
-
-        NRF_SAADC->EVENTS_END = 0;
-        NRF_SAADC->TASKS_STOP = 1;
-        while (!NRF_SAADC->EVENTS_STOPPED)
-            ;
-        NRF_SAADC->EVENTS_STOPPED = 0;
-
-        // Errata 212 workaround
-        // https://github.com/NordicPlayground/nRF52-ADC-examples/blob/master/nrfx_saadc_simple_low_power_app_timer_multichannel_oversample/main.c
-        if (nrf52_errata_212())
-        {
-            volatile uint32_t temp1 = *(volatile uint32_t *)0x40007640ul;
-            volatile uint32_t temp2 = *(volatile uint32_t *)0x40007644ul;
-            volatile uint32_t temp3 = *(volatile uint32_t *)0x40007648ul;
-            *(volatile uint32_t *)0x40007FFCul = 0ul;
-            *(volatile uint32_t *)0x40007FFCul;
-            *(volatile uint32_t *)0x40007FFCul = 1ul;
-            *(volatile uint32_t *)0x40007640ul = temp1;
-            *(volatile uint32_t *)0x40007644ul = temp2;
-            *(volatile uint32_t *)0x40007648ul = temp3;
-        }
-
-        NRF_SAADC->ENABLE = 0;
-
-        // Force explicit double-precision calculations
-        double raw_double = (double)raw_value;
-        double step1 = raw_double * ADC_SCALE_FACTOR;
-        double step2 = step1 / ADC_FULL_SCALE;
-        double vddh = ADC_RANGE_VOLTS * step2;
-
-        return (float)vddh;
+        // STEP 5 (battery): raw NRF_SAADC VDDHDIV5 sampling (12-bit, gain
+        // 1/4, internal ref) with the errata-212 workaround, then
+        // vddh = ADC_RANGE_VOLTS * raw * ADC_SCALE_FACTOR / ADC_FULL_SCALE.
+        // The register code is kept verbatim in git history (this file, as of
+        // commit cd7cfd9); it needs the nRF SDK headers (nrf52840.h /
+        // nrf52_erratas.h), which the Zephyr include path does not provide
+        // yet. Returns 0 V until step 5 lands.
+        return 0;
     }
 }

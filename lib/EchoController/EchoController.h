@@ -1,7 +1,7 @@
 #pragma once
 
-#include <Arduino.h>
-#include <CG_RadSens.h>
+#include <echorad_platform.h> // millis() seam replacing <Arduino.h>
+#include "rad_sens.h"         // Zephyr RadSens driver (src/)
 
 namespace EchoController
 {
@@ -115,7 +115,7 @@ namespace EchoController
     class Controller
     {
     public:
-        explicit Controller(CG_RadSens *radSens, BuzzerCallback buzz, BlinkCallback blink) : radSens(radSens), buzzCallback(buzz), blinkCallback(blink) {}
+        explicit Controller(RadSens *radSens, BuzzerCallback buzz, BlinkCallback blink) : radSens(radSens), buzzCallback(buzz), blinkCallback(blink) {}
 
         void init();
 
@@ -185,7 +185,7 @@ namespace EchoController
         uint32_t getUptimeSeconds() const;
 
     private:
-        CG_RadSens *radSens;
+        RadSens *radSens;
         BuzzerCallback buzzCallback;
         BlinkCallback blinkCallback;
 

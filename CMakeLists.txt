@@ -19,12 +19,13 @@ target_sources(app PRIVATE
   src/main.cpp
   src/rad_sens.cpp
   lib/display_mock/Display.cpp
-  # --- added in later migration steps ---
-  # lib/EchoController/EchoController.cpp   # step 3: business logic
+  lib/EchoController/EchoController.cpp
 )
 
 target_include_directories(app PRIVATE
   lib
   lib/display_mock
+  lib/EchoController
   include
+  src
 )
