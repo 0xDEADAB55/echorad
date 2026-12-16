@@ -937,7 +937,13 @@ namespace EchoController
 
     void Controller::accumulateDose(float deltaHours)
     {
-        accumulatedDoseSv += getObservedLevelSv() * deltaHours;
+        // Dose always integrates the dynamic (short-window) rate: windowed-rate
+    // integration tiles time, so the integral equals total counts x
+    // conversion and stays unbiased across exposure transitions. The static
+    // average's sliding-window lag would undercount onset and credit dose
+    // after leaving. The observe toggle therefore only drives the displayed
+    // value and zone bands, not the accumulator.
+    accumulatedDoseSv += dynamicRadiationLevel * deltaHours;
     }
 
     void Controller::resetAccumulatedDose()
