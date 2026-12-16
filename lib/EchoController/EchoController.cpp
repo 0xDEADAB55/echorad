@@ -20,7 +20,7 @@ namespace EchoController
             {MenuItemKind::Observe, "Набл.: "},
             {MenuItemKind::Reset, "Сброс ->"},
             {MenuItemKind::DoseMenu, "Доза ->"},
-            // {MenuItemKind::Beacon, "Bluetooth: "},
+            {MenuItemKind::Beacon, "Bluetooth ->"},
             {MenuItemKind::Wake, "Пробужд: "},
             {MenuItemKind::LevelAlarm, "Трев.уров "},
             {MenuItemKind::Alarm, "Трев.нак "},
@@ -52,6 +52,20 @@ namespace EchoController
             {MenuItemKind::MenuBack, "<- Назад"},
         };
         constexpr uint8_t DOSE_MENU_COUNT = sizeof(DOSE_MENU) / sizeof(DOSE_MENU[0]);
+
+        // "Bluetooth" submenu — beacon settings + identity regeneration.
+        constexpr MenuItemDef BEACON_MENU[] = {
+            {MenuItemKind::BeaconInterval, "Интервал: "},
+            {MenuItemKind::BeaconUrgent, "Срочно: "},
+            {MenuItemKind::BeaconNewId, "Новый ID"},
+            {MenuItemKind::MenuBack, "<- Назад"},
+        };
+        constexpr uint8_t BEACON_MENU_COUNT = sizeof(BEACON_MENU) / sizeof(BEACON_MENU[0]);
+
+        // Beacon send intervals (ms); 0 = off.
+        constexpr uint32_t BEACON_INTERVALS[] = {0, 2000, 10000, 30000, 60000, 600000};
+        constexpr uint8_t BEACON_INTERVAL_COUNT =
+            sizeof(BEACON_INTERVALS) / sizeof(BEACON_INTERVALS[0]);
 
         // Wake-up dose presets (µSv); 0 = no wake-up / no alarm.
         constexpr float WAKE_PRESETS[] = {0.0f, 0.3f, 1.0f, 3.0f, 10.0f, 100.0f};
@@ -86,7 +100,7 @@ namespace EchoController
         // Mounted at /lfs (app.overlay fstab entry).
         constexpr char SETTINGS_PATH[] = "/lfs/echorad.cfg";
         constexpr uint32_t SETTINGS_MAGIC = 0x45434831ul; // "ECH1"
-        constexpr uint8_t SETTINGS_VERSION = 2;
+        constexpr uint8_t SETTINGS_VERSION = 3;
 
         struct SettingsBlob
         {
@@ -96,7 +110,8 @@ namespace EchoController
             uint8_t sound;   // SoundMode
             uint8_t light;   // isLightOn
             uint8_t observe; // isModeStatic
-            uint8_t beacon;  // beaconEnabled
+            uint8_t beaconInterval; // Index into BEACON_INTERVALS
+            uint8_t beaconUrgent;   // Urgent sends enabled
             float wakeSv;    // Threshold values — resolved to preset indices at load
             float levelSv;
             float alarmSv;
@@ -251,6 +266,8 @@ namespace EchoController
                         factoryReset();
                     else if (confirmKind == MenuItemKind::SaveDose)
                         saveDose();
+                    else if (confirmKind == MenuItemKind::BeaconNewId)
+                        regenIdentityRequest = true;
                 }
                 confirmPending = false;
             }
@@ -343,7 +360,9 @@ namespace EchoController
             isModeStatic = !isModeStatic;
             break;
         case MenuItemKind::Beacon:
-            setBeaconMode(!beaconEnabled);
+            activeSubmenu = SubmenuId::Beacon;
+            uiState = UiState::Submenu;
+            submenuCursor = 0;
             break;
         case MenuItemKind::Wake:
             cycleWakePreset();
@@ -379,9 +398,16 @@ namespace EchoController
         case MenuItemKind::Light:
             isLightOn = !isLightOn;
             break;
+        case MenuItemKind::BeaconInterval:
+            cycleBeaconInterval();
+            break;
+        case MenuItemKind::BeaconUrgent:
+            toggleBeaconUrgent();
+            break;
         case MenuItemKind::ResetDose:
         case MenuItemKind::FactoryReset:
         case MenuItemKind::SaveDose:
+        case MenuItemKind::BeaconNewId:
             // Confirmed actions require an explicit да/нет confirmation;
             // the default answer is "нет" (the safe side).
             confirmPending = true;
@@ -448,7 +474,8 @@ namespace EchoController
         soundMode = SoundMode::Beep;
         isLightOn = true;
         isModeStatic = true;
-        beaconEnabled = false;
+        beaconIntervalIndex = 2;
+        beaconUrgent = true;
         wakePresetIndex = 0;
         levelPresetIndex = 0;
         alarmPresetIndex = 0;
@@ -492,7 +519,9 @@ namespace EchoController
             soundMode = (SoundMode)blob.sound;
         isLightOn = blob.light != 0;
         isModeStatic = blob.observe != 0;
-        beaconEnabled = blob.beacon != 0;
+        if (blob.beaconInterval < BEACON_INTERVAL_COUNT)
+            beaconIntervalIndex = blob.beaconInterval;
+        beaconUrgent = blob.beaconUrgent != 0;
         // Thresholds arrive as values; resolve them against the current preset
         // lists. A value no longer listed (preset removed) falls back to 0.
         wakePresetIndex = findPresetIndex(WAKE_PRESETS, WAKE_PRESET_COUNT, blob.wakeSv);
@@ -508,7 +537,8 @@ namespace EchoController
             SETTINGS_MAGIC, SETTINGS_VERSION,
             (uint8_t)(isUsingMicroSieverts ? 1 : 0), (uint8_t)soundMode,
             (uint8_t)(isLightOn ? 1 : 0), (uint8_t)(isModeStatic ? 1 : 0),
-            (uint8_t)(beaconEnabled ? 1 : 0),
+            (uint8_t)beaconIntervalIndex,
+            (uint8_t)(beaconUrgent ? 1 : 0),
             getWakeThresholdSv(), getLevelAlarmThresholdSv(), getAlarmThresholdSv(),
             autoOffIndex};
 
@@ -812,6 +842,11 @@ namespace EchoController
                 *count = DOSE_MENU_COUNT;
                 return DOSE_MENU;
             }
+            if (activeSubmenu == SubmenuId::Beacon)
+            {
+                *count = BEACON_MENU_COUNT;
+                return BEACON_MENU;
+            }
             *count = INDICATION_MENU_COUNT;
             return INDICATION_MENU;
         }
@@ -862,9 +897,36 @@ namespace EchoController
 
     // --- Mocked settings ---
 
-    bool Controller::getBeaconEnabled() const
+    uint8_t Controller::getBeaconIntervalIndex() const
     {
-        return beaconEnabled;
+        return beaconIntervalIndex;
+    }
+
+    uint32_t Controller::getBeaconIntervalMs() const
+    {
+        return BEACON_INTERVALS[beaconIntervalIndex];
+    }
+
+    bool Controller::getBeaconUrgent() const
+    {
+        return beaconUrgent;
+    }
+
+    void Controller::cycleBeaconInterval()
+    {
+        beaconIntervalIndex = (beaconIntervalIndex + 1) % BEACON_INTERVAL_COUNT;
+    }
+
+    void Controller::toggleBeaconUrgent()
+    {
+        beaconUrgent = !beaconUrgent;
+    }
+
+    bool Controller::consumeRegenIdentityRequest()
+    {
+        bool req = regenIdentityRequest;
+        regenIdentityRequest = false;
+        return req;
     }
 
     float Controller::getWakeThresholdSv() const
@@ -915,12 +977,6 @@ namespace EchoController
     bool Controller::isTimingCritical() const
     {
         return alarmState == AlarmState::Ringing || wakeBeepsRemaining > 0;
-    }
-
-    void Controller::setBeaconMode(bool enabled)
-    {
-        beaconEnabled = enabled;
-        // TODO: enable/disable BLE beacon (mock for now)
     }
 
     // --- Accumulated dose (mock) ---

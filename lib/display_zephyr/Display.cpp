@@ -406,10 +406,6 @@ namespace EchoDisplay
             snprintf(buf, bufSize, "%s%s", title,
                      controller->getIsModeObserveStatic() ? "стат" : "динам");
             break;
-        case EchoController::MenuItemKind::Beacon:
-            snprintf(buf, bufSize, "%s%s", title,
-                     controller->getBeaconEnabled() ? "вкл" : "выкл");
-            break;
         // Note: MenuItemKind::Wake, ::Alarm and ::LevelAlarm have no string
         // labels — renderMenu() draws them with mixed fonts (title + digit-font
         // value + explicit unit).
@@ -452,6 +448,18 @@ namespace EchoDisplay
         case EchoController::MenuItemKind::Light:
             snprintf(buf, bufSize, "%s%s", title,
                      controller->getIsLightOn() ? "вкл" : "выкл");
+            break;
+        case EchoController::MenuItemKind::BeaconInterval:
+        {
+            static const char *const names[] = {"выкл", "2с", "10с", "30с", "1м", "10м"};
+            const uint8_t idx = controller->getBeaconIntervalIndex();
+            snprintf(buf, bufSize, "%s%s", title,
+                     idx < (sizeof(names) / sizeof(names[0])) ? names[idx] : "?");
+            break;
+        }
+        case EchoController::MenuItemKind::BeaconUrgent:
+            snprintf(buf, bufSize, "%s%s", title,
+                     controller->getBeaconUrgent() ? "вкл" : "выкл");
             break;
         default:
             snprintf(buf, bufSize, "%s", title);

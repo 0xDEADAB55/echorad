@@ -72,7 +72,10 @@ namespace EchoController
         DoseMenu,   // Open submenu (manual dose save)
         Observe,    // Toggle dynamic <-> static observation
         ResetDose,  // Action: reset accumulated dose
-        Beacon,     // Toggle Bluetooth beacon (mock)
+        Beacon,     // Open submenu (beacon settings)
+        BeaconInterval, // Submenu: cycle beacon send interval
+        BeaconUrgent,   // Submenu: toggle urgent sends
+        BeaconNewId,    // Submenu: generate a new identity address
         Wake,       // Cycle wake-up dose presets (mock)
         Alarm,      // Cycle alarm dose presets (mock)
         LevelAlarm, // Cycle current-level alarm presets (µSv/h)
@@ -89,7 +92,8 @@ namespace EchoController
     {
         Indication, // Sound + light
         Reset,      // Destructive actions (dose reset, factory reset)
-        Dose        // Manual dose save
+        Dose,       // Manual dose save
+        Beacon      // Beacon settings + identity regeneration
     };
 
     enum class AlarmKind : uint8_t
@@ -141,8 +145,10 @@ namespace EchoController
         const char *getConfirmTitle() const; // Action being confirmed
         uint8_t getConfirmCursor() const;    // 0 = да, 1 = нет
 
-        // --- Mocked settings (values stored; hardware behaviour TODO) ---
-        bool getBeaconEnabled() const;
+        // --- Beacon settings (step 9: real BLE beacon) ---
+        uint8_t getBeaconIntervalIndex() const; // Index into BEACON_INTERVALS
+        uint32_t getBeaconIntervalMs() const;   // Current interval in ms (0 = off)
+        bool getBeaconUrgent() const;
         float getWakeThresholdSv() const; // 0 = "нет" (no wake-up)
         float getAlarmThresholdSv() const; // 0 = "нет" (no alarm)
 
@@ -163,7 +169,11 @@ namespace EchoController
         uint32_t getAccumulatedSinceSeconds() const;
         void accumulateDose(float deltaHours); // Integrates observed rate × elapsed time
         void resetAccumulatedDose();           // Really zeroes the accumulator
-        void setBeaconMode(bool enabled);      // Stores flag; radio TODO
+        void cycleBeaconInterval();
+        void toggleBeaconUrgent();
+        // Consumed by main.cpp: the submenu requested a new beacon identity;
+        // the beacon module regenerates it and persists the suffix.
+        bool consumeRegenIdentityRequest();
 
         // Returns whether the UI changed between two consecutive calls to needUpdateUI() (i.e. whether the display needs to be updated)
         bool needUpdateUI();
@@ -249,8 +259,10 @@ namespace EchoController
         const char *confirmTitle = "";
         uint8_t confirmCursor = 1; // 0 = да, 1 = нет — default: нет (safe side)
 
-        // Mocked settings
-        bool beaconEnabled = false;
+        // Beacon settings (step 9)
+        uint8_t beaconIntervalIndex = 2; // Default: 10 s (index into BEACON_INTERVALS)
+        bool beaconUrgent = true;
+        bool regenIdentityRequest = false;
         uint8_t wakePresetIndex = 0; // Index into WAKE_PRESETS (0 = off)
         uint8_t alarmPresetIndex = 0; // Index into ALARM_PRESETS (0 = off)
         uint8_t levelPresetIndex = 0; // Index into LEVEL_ALARM_PRESETS (0 = off)

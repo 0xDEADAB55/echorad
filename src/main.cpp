@@ -27,6 +27,7 @@
 #include <zephyr/sys/printk.h>
 
 #include <Display.h>
+#include <beacon.h>
 #include <EchoController.h>
 #include <echorad_platform.h>
 #include "rad_sens.h"
@@ -285,6 +286,11 @@ int main(void)
 	display.init();
 	controller.init();
 
+	// BLE beacon: interval/urgent follow the controller every tick (Bluetooth
+	// submenu); the identity suffix lives in /lfs/echorad.id.
+	Beacon beacon;
+	beacon.init();
+
 	k_timer_init(&buzz_stop_timer, buzz_stop_isr, NULL);
 
 	// Setup OLED buttons: input + pull-up, any-edge interrupt (CHANGE).
@@ -341,6 +347,22 @@ int main(void)
 		}
 		display.update();
 		controller.tick();
+		// Bluetooth submenu: identity regeneration + beacon settings follow
+		// the controller state every tick.
+		if (controller.consumeRegenIdentityRequest())
+			beacon.regenerateIdentity();
+		beacon.configure(controller.getBeaconIntervalMs(),
+			       controller.getBeaconUrgent());
+		// BLE beacon: payload is read from the controller every tick; the
+		// module decides the bursts (periodic + urgent) and advertising on/off.
+		BeaconData beaconData = {
+			controller.getDynamicRadiationLevel(),
+			controller.getStaticRadiationLevel(),
+			controller.getAccumulatedDoseSv(),
+			controller.getBatteryLevelVoltage(),
+			controller.getIsBatteryCharging(),
+		};
+		beacon.tick(millis(), beaconData);
 		// Sleep until the next pass. Was __SEV()/__WFE() on Arduino; Zephyr's
 		// idle thread does the real WFE. Power optimization is a later phase.
 		// (Arduino skipped the sleep while isTimingCritical(); with the

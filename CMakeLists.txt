@@ -17,6 +17,7 @@ project(echorad)
 
 target_sources(app PRIVATE
   src/main.cpp
+  src/beacon.cpp
   src/rad_sens.cpp
   lib/display_zephyr/Display.cpp
   lib/arduino_compat/Print.cpp
