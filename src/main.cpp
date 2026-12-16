@@ -1,25 +1,22 @@
 // ECHORAD — Zephyr / nRF Connect SDK firmware.
 //
-// Migration step 1: platform layer only.
-// Ported 1:1 from the Arduino firmware — the original is kept in
-// src/main_arduino.cpp for reference. Same structure, same logic, same
-// quirks; only the hardware plumbing differs:
+// Ported 1:1 from the original firmware: same structure, same logic, same
+// quirks — the quirks are intentional; check AGENTS.md
+// before changing behavior.
 //
-//   Arduino               -> Zephyr (this port)
-//   pinMode/digitalWrite  -> gpio_pin_configure / gpio_pin_set
-//   digitalRead           -> gpio_pin_get
-//   attachInterrupt       -> gpio callbacks (flag-only, as before)
-//   tone()                -> hardware PWM2 ch0 routed to P0.02 (app.overlay),
-//                            the same peripheral the Arduino core's tone()
-//                            uses (Tone.cpp: NRF_PWM2, channel 0)
+// Hardware plumbing layer: GPIO, PWM buzzer, button ISRs and the millis()
+// seam sit here; application logic lives in EchoController / Display /
+// Beacon. Peripheral choices:
+//
+//   buttons / geiger      -> GPIO callbacks (flag-only, dispatched in loop)
+//   buzzer                -> hardware PWM2 ch0 routed to P0.02 (app.overlay)
 //   millis()              -> (uint32_t)k_uptime_get()  [same 32-bit wrap]
-//   delay()               -> k_sleep()
-//   __SEV/__WFE sleep     -> k_msleep(1) (power optimization is a later phase)
-//   Serial                -> USB CDC ACM console (printk)
-//
-// Not here yet (later migration steps):
-//   - power optimization, BLE (the display is real since step 6:
-//     lib/display_zephyr + vendored Adafruit GFX/SSD1306 in lib_external)
+//   delay / idle          -> k_sleep() / k_msleep(1) (power optimization
+//                            deferred)
+//   console               -> USB CDC ACM (printk)
+//   display               -> lib/display_zephyr + vendored Adafruit
+//                            GFX/SSD1306 in lib_external
+//   radio                 -> src/beacon (BLE beacon)
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
@@ -33,25 +30,24 @@
 #include "rad_sens.h"
 
 // --- millis() shim -----------------------------------------------------------
-// Same 32-bit wrap as Arduino's millis() (~49.7 days), so EchoController's
-// existing wrap-handling logic stays valid unchanged.
-// Declared in include/echorad_platform.h (the Arduino.h seam for the
-// controller); non-static so EchoController.cpp links against it.
+// 32-bit wrap (~49.7 days) matching the legacy millis() semantics, so
+// EchoController's wrap-handling logic stays valid unchanged. Declared in
+// include/echorad_platform.h; non-static so EchoController.cpp links
+// against it.
 uint32_t millis()
 {
 	return (uint32_t)k_uptime_get();
 }
 
 // --- hardware specs ---------------------------------------------------------------
-// GPIO ports: the SoC's gpio0/gpio1 devices. Pin numbers are constants here —
-// identical to the Arduino firmware's PIN_xxx constants
-// (vendor/variants/nicenano/variant.h, identity pin map). They used to be DT
-// nodes in app.overlay, but edtlib only emits property macros for nodes that
-// have a binding, so plain port+pin constants are the robust form.
+// GPIO ports: the SoC's gpio0/gpio1 devices. Pin numbers are constants here
+// (identity pin map on the nice!nano clone). They used to be DT nodes in
+// app.overlay, but edtlib only emits property macros for nodes that have a
+// binding, so plain port+pin constants are the robust form.
 static const struct device *const GPIO_P0 = DEVICE_DT_GET(DT_NODELABEL(gpio0));
 static const struct device *const GPIO_P1 = DEVICE_DT_GET(DT_NODELABEL(gpio1));
 
-// Pin map (Arduino constant -> physical pin):
+// Pin map (logical -> physical pin):
 //   K1/Up     PIN_104 -> P1.04      K2/Down    PIN_011 -> P0.11
 //   K3/Select PIN_100 -> P1.00      K4/Switch  PIN_024 -> P0.24
 //   geiger    PIN_106 -> P1.06      indicator  PIN_017 -> P0.17
@@ -64,13 +60,13 @@ static constexpr gpio_pin_t PIN_GEIGER = 6;         // P1.06
 static constexpr gpio_pin_t PIN_LED_INDICATOR = 17; // P0.17
 
 // Buzzer (P0.02 — was PIN_002): hardware PWM2 channel 0, routed to P0.02 in
-// app.overlay — the same peripheral/channel the Arduino core's tone() uses.
+// app.overlay — buzzer routed to PWM2 channel 0.
 static const struct device *const BUZZER_DEV = DEVICE_DT_GET(DT_NODELABEL(pwm2));
 static constexpr uint8_t BUZZER_PWM_CHANNEL = 0;
 
 // --- button input layer --------------------------------------------------------
 // All four button callbacks only set a flag; the loop debounces, classifies
-// short/long press and dispatches — identical to the Arduino version.
+// short/long press and dispatches.
 struct ButtonState
 {
 	const struct device *port;
@@ -102,10 +98,10 @@ static void initButton(ButtonState &b, const struct device *port, gpio_pin_t pin
 // --- controller wiring (step 3) -------------------------------------------------------
 // The controller is constructed in main() (function scope, so nothing depends
 // on static-init order); button dispatch below reaches it through this
-// pointer, mirroring the Arduino main's global controller.
+// pointer (single global controller).
 static EchoController::Controller *gController = nullptr;
 
-// Array index -> logical button (UI redesign mapping), as in the Arduino code:
+// Array index -> logical button (UI mapping):
 // K1=Up, K2=Down, K3=Select, K4=Switch.
 static const EchoController::ButtonId buttonIds[4] = {
 	EchoController::ButtonId::Up,     // K1 (was sound)
@@ -124,7 +120,7 @@ static uint32_t blinkOffAt = 0;
 // loop iteration coalesce into one.
 volatile uint32_t impulseReceived = 0;
 
-// --- GPIO callbacks (ISR context: flag-only, like the Arduino ISRs) -------------
+// --- GPIO callbacks (ISR context: flag-only) -------------
 static struct gpio_callback btn_up_cb;
 static struct gpio_callback btn_down_cb;
 static struct gpio_callback btn_select_cb;
@@ -174,7 +170,7 @@ static void buzz_stop_isr(struct k_timer *timer)
 
 static void buzz(uint32_t freq, uint32_t durationMs)
 {
-	// Same range guard as the Arduino core's tone() (20..25000 Hz).
+// Frequency range guard (20..25000 Hz), as the buzzer hardware expects.
 	if (freq < 20 || freq > 25000)
 	{
 		return;
@@ -210,7 +206,7 @@ static void blinkOff()
 
 // --- button event dispatch (step 3: into the controller UI state machine)
 // Debounce/short-long classification happens above (platform layer); the
-// dispatch itself is the same as the Arduino main.
+// dispatch: debounced press/release -> controller.onButton().
 static void onButtonEvent(uint8_t index, bool isLongPress)
 {
 	gController->onButton(buttonIds[index], isLongPress);
@@ -274,10 +270,10 @@ int main(void)
 	printk("ECHORAD (Zephyr step 3: platform + controller) booting\n");
 
 	// RadSens module on I2C0 (SDA P1.15 / SCL P1.13, address 0x66) — pins
-	// per app.overlay, identical to the Arduino Wire.setPins layout.
+	// per app.overlay (the board's Wire pin layout).
 	RadSens radSens(DEVICE_DT_GET(DT_NODELABEL(i2c0)), RS_DEFAULT_I2C_ADDRESS);
 
-	// Same wiring as the Arduino main: the controller takes the sensor + the
+	// Wiring: the controller takes the sensor + the
 	// buzz/blink callbacks; the display pulls UI state from the controller.
 	EchoController::Controller controller(&radSens, buzz, blink);
     EchoDisplay::Display display(DEVICE_DT_GET(DT_NODELABEL(i2c0)), &controller);
@@ -294,7 +290,7 @@ int main(void)
 	k_timer_init(&buzz_stop_timer, buzz_stop_isr, NULL);
 
 	// Setup OLED buttons: input + pull-up, any-edge interrupt (CHANGE).
-	// Pressed = pin LOW, same as digitalRead(pin) == LOW on Arduino.
+	// Pressed = pin LOW (pull-ups configured above).
 	initButton(buttonStates[0], GPIO_P1, PIN_BTN_UP);
 	initButton(buttonStates[1], GPIO_P0, PIN_BTN_DOWN);
 	initButton(buttonStates[2], GPIO_P1, PIN_BTN_SELECT);
@@ -336,7 +332,7 @@ int main(void)
 		blinkOff();
 		if (impulseReceived)
 		{
-			// Same as the Arduino loop: the controller handles the pulse
+			// The controller handles the pulse
 			// (sound-mode click/beep + blinkCallback()).
 			impulseReceived = 0;
 			controller.onGeigerPulseReceived();
@@ -363,11 +359,10 @@ int main(void)
 			controller.getIsBatteryCharging(),
 		};
 		beacon.tick(millis(), beaconData);
-		// Sleep until the next pass. Was __SEV()/__WFE() on Arduino; Zephyr's
-		// idle thread does the real WFE. Power optimization is a later phase.
-		// (Arduino skipped the sleep while isTimingCritical(); with the
-		// shallow k_msleep(1) the 1 ms cadence keeps beep edges accurate,
-		// so the gate is not needed here.)
+		// Sleep until the next pass; Zephyr's idle thread does the real WFE.
+		// Power optimization is a later phase. (The legacy firmware skipped
+		// sleeping while isTimingCritical(); with the shallow k_msleep(1)
+		// the 1 ms cadence keeps beep edges accurate, so no gate is needed.)
 		k_msleep(1);
 	}
 

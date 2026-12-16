@@ -6,19 +6,18 @@
 
 // RadSens (ClimateGuard) Geiger counter module — Zephyr driver.
 //
-// Rewrite of the Arduino CG_RadSens library (github.com/climateguard/RadSens),
+// Rewrite of the CG_RadSens library (github.com/climateguard/RadSens),
 // keeping the wire protocol and the method names used by EchoController
 // (including the original "Intensy" spelling) so the controller code ports
 // unchanged.
 //
-// Protocol (from CG_RadSens.cpp, ARDUINO path): write the register address,
-// then read N bytes — the same two-transaction sequence as
-// Wire.beginTransmission()/write()/endTransmission() + requestFrom().
+// Protocol (per the original driver): write the register address, then read
+// N bytes — a two-transaction write-then-read sequence.
 //
-// Agreed migration differences from the Arduino library:
+// Agreed migration differences from the original library:
 //  - register 0x09 (pulse counter) is never read: the module resets its
 //    accumulated counter on read, and we must not clear it.
-//  - no init(): the Arduino Controller never called it either.
+//  - no init(): the original driver's Controller never called it either.
 
 // Default RadSens I2C address (RS_DEFAULT_I2C_ADDRESS)
 static constexpr uint8_t RS_DEFAULT_I2C_ADDRESS = 0x66;

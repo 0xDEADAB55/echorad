@@ -5,8 +5,8 @@
 #include <nrf52_erratas.h> // Step 5: errata checks (nrf52_errata_212)
 // Zephyr migration: <InternalFileSystem.h> (Adafruit LittleFS) is replaced by
 // the Zephyr FS API over littlefs (same blob format; the filesystem is
-// mounted at /lfs via the fstab entry in app.overlay). The Arduino build
-// got the SDK headers via <Arduino.h>; here they are included explicitly
+// mounted at /lfs via the fstab entry in app.overlay). The legacy build
+// got the SDK headers via its platform header; here they are included
 // (the mdk include path is added in CMakeLists.txt).
 
 namespace EchoController
@@ -154,8 +154,7 @@ namespace EchoController
         accumulatedSinceMs = millis();
         lastActivityMs = millis();
         // Step 4: littlefs is mounted at boot via the fstab entry in
-        // app.overlay (automount) — no explicit mount here (the Arduino
-        // InternalFS.begin() equivalent).
+        // app.overlay (automount) — no explicit mount call here.
         loadSettings();
         loadDose();
     }
@@ -544,8 +543,7 @@ namespace EchoController
 
         struct fs_file_t file;
         fs_file_t_init(&file);
-        // FS_O_TRUNC rewrites the file on every save (the Arduino code did
-        // seek(0)+truncate(0) after FILE_O_WRITE opened at END).
+        // FS_O_TRUNC rewrites the file on every save.
         if (fs_open(&file, SETTINGS_PATH, FS_O_WRITE | FS_O_CREATE | FS_O_TRUNC) != 0)
             return;
         fs_write(&file, (const uint8_t *)&blob, sizeof(blob));
@@ -895,7 +893,7 @@ namespace EchoController
         return confirmCursor;
     }
 
-    // --- Mocked settings ---
+    // --- Settings ---
 
     uint8_t Controller::getBeaconIntervalIndex() const
     {
@@ -979,7 +977,7 @@ namespace EchoController
         return alarmState == AlarmState::Ringing || wakeBeepsRemaining > 0;
     }
 
-    // --- Accumulated dose (mock) ---
+    // --- Accumulated dose ---
 
     float Controller::getAccumulatedDoseSv() const
     {

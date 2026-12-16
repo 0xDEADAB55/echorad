@@ -1,8 +1,8 @@
 #pragma once
 
-// Zephyr port (step 6): <Arduino.h>/<Wire.h> replaced by the Zephyr device
-// header; the panel is reached through the Wire-compatible I2C adapter that
-// the vendored Adafruit_SSD1306 uses internally (lib/arduino_compat).
+// Zephyr display layer: the panel is reached through the Wire-compatible
+// I2C adapter that the vendored Adafruit_SSD1306 uses internally
+// (lib/arduino_compat).
 #include <zephyr/device.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>

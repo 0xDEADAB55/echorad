@@ -13,12 +13,11 @@ RadSens::RadSens(const struct device *i2c, uint8_t sensorAddress)
 
 bool RadSens::readReg(uint8_t regAddr, uint8_t *dest, uint8_t num)
 {
-    // Same two-transaction sequence as the Arduino Wire code:
-    //   Wire.beginTransmission(addr); Wire.write(reg); Wire.endTransmission();
-    //   Wire.requestFrom(addr, num); ...
-    // (endTransmission() sends STOP; the read is a separate transaction.)
-    // Per-transfer timeout: CONFIG_I2C_TRANSFER_TIMEOUT_MS (50 ms — the
-    // Arduino firmware's Wire.setTimeout(50)).
+    // Two-transaction sequence per the module protocol: write the register
+    // address, then read N bytes (the write ends with STOP; the read is a
+    // separate transaction).
+    // Per-transfer timeout: CONFIG_I2C_NRFX_TRANSFER_TIMEOUT (50 ms, as the
+    // legacy firmware's 50 ms I2C timeout).
     if (i2c_write(_i2c, &regAddr, 1, _sensorAddress) != 0)
         return false;
 

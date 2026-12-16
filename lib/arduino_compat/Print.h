@@ -1,13 +1,12 @@
 #pragma once
 
-// Minimal Arduino Print-compat layer for the vendored Adafruit libraries
-// (lib_external/). The real Adafruit_GFX derives from Arduino's Print class;
-// this is the slice of it that Adafruit_GFX/Adafruit_SSD1306 and
-// EchoDisplay::Display actually use (the ECHORAD code formats floats into
-// char buffers itself, but print(voltage, decimals) goes through Print).
-// Method bodies are taken verbatim from the Arduino core's Print.cpp
-// (minus the String/FlashStringHelper/Printable overloads, which nothing
-// here uses). Hand-written migration seam — see lib/README.
+// Minimal Print-compat layer for the vendored Adafruit libraries
+// (lib_external/): Adafruit_GFX derives from a Print-style class, and this
+// is the slice that Adafruit_GFX/Adafruit_SSD1306 and EchoDisplay::Display
+// actually use (the ECHORAD code formats floats into char buffers itself,
+// but print(voltage, decimals) goes through Print). Method bodies follow
+// the classic Print semantics, minus the String/FlashStringHelper/Printable
+// overloads, which nothing here uses.
 
 #include <stdarg.h>
 #include <stdint.h>

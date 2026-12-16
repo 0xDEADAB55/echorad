@@ -7,9 +7,6 @@
 #
 # The firmware is C++ (CONFIG_CPP in prj.conf). Handmade libraries live in
 # lib/, downloaded third-party code will live in lib_external/.
-# The PlatformIO tree (platformio.ini, boards/nicenano.json, vendor/, ...)
-# is untouched and parked until the migration is complete.
-
 cmake_minimum_required(VERSION 3.20.0)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})

@@ -4,7 +4,7 @@
 #include <FontTimesNR.h>
 #include <FontFreeMono.h>
 #include <FontBat6.h>
-// Zephyr port: k_msleep replaces Arduino delay(); fabs for the float abs().
+// Zephyr port: k_msleep for delays; fabs for the float abs().
 #include <zephyr/kernel.h>
 #include <math.h>
 
@@ -107,7 +107,7 @@ namespace EchoDisplay
         display.setFont(MAIN_FONT);
         display.println("НАКОПЛЕНО");
 
-        // Dose value (mock: accumulator stays at 0 until implemented).
+        // Dose value (real accumulated dose from the controller).
         const bool usingSv = controller->getIsUsingMicroSieverts();
         const float doseSv = controller->getAccumulatedDoseSv();
         const float dose = usingSv ? doseSv : doseSv / R_TO_SV_RATIO;

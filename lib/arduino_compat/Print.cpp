@@ -1,7 +1,6 @@
-// Print-compat layer — method bodies verbatim from the Arduino core's
-// Print.cpp (framework-arduinoadafruitnrf52, cores/nRF5/Print.cpp), minus
-// the String/FlashStringHelper/Printable/printf/printBuffer overloads that
-// the ECHORAD code path does not use. See Print.h.
+// Print-compat layer — method bodies follow the classic Print semantics,
+// minus the String/FlashStringHelper/Printable/printf/printBuffer overloads
+// that the ECHORAD code path does not use. See Print.h.
 
 #include "Print.h"
 

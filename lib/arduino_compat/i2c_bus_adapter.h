@@ -1,8 +1,8 @@
 #pragma once
 
-// Wire-compatible adapter over a Zephyr I2C master bus (hand-written
-// migration seam for the vendored Adafruit_SSD1306, which talks to the
-// panel through Arduino's Wire API). The driver's call sequence —
+// Wire-compatible adapter over a Zephyr I2C master bus (hand-written seam
+// for the vendored Adafruit_SSD1306, which talks to the panel through a
+// Wire-style API). The driver's call sequence —
 // beginTransmission(addr) / write(bytes) / endTransmission() — is kept
 // byte-identical; endTransmission() issues one Zephyr i2c_write()
 // (START, addr+W, buffered data, STOP), matching Wire's behavior.
@@ -22,7 +22,7 @@ public:
 
     explicit I2cBusAdapter(const struct device *i2c) : _i2c(i2c), _addr(0), _len(0) {}
 
-    // --- Arduino Wire API surface used by Adafruit_SSD1306 ---
+    // --- Wire-style API surface used by Adafruit_SSD1306 ---
 
     void begin() {} // Zephyr I2C is configured from devicetree
 

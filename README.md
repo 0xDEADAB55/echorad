@@ -11,7 +11,7 @@ UF2 bootloader). Custom PCB designed in KiCad/EasyEDA.
 (NCS) 3.4.3 = Zephyr 4.4.2**, board target `promicro_nrf52840/nrf52840/uf2`.
 Migrated from PlatformIO/Arduino in December 2026 — the full architecture,
 migration record and preserved quirks live in
-[docs/PROJECT_SUMMARY.md](docs/PROJECT_SUMMARY.md).
+[AGENTS.md](AGENTS.md).
 
 ## Hardware
 
@@ -65,7 +65,8 @@ machine.
 | `include/echorad_platform.h` | platform seam (`millis()`) replacing `<Arduino.h>` |
 | `app.overlay` | littlefs fstab + PWM2 routing + I2C0 pin remap |
 | `prj.conf`, `CMakeLists.txt` | Zephyr config / build |
-| `docs/PROJECT_SUMMARY.md` | architecture, migration record, quirks — the deep doc |
+| `AGENTS.md` | architecture, migration record, quirks — the deep doc |
+| `docs/PROTOCOL.md` | BLE beacon wire protocol — layout, byte order, examples, parser |
 | `commands.md` | build/flash notes for the dev machine |
 
 ## PlatformIO: parked
@@ -82,4 +83,4 @@ the primary one.
 - RadSens: https://github.com/climateguard/RadSens
 - Fonts: https://github.com/immortalserg/AdafruitGFXRusFonts
 - nice!nano v2 Arduino core: https://github.com/selimmeric/Adafruit_nRF52_Arduino_Nice-NanoV2
-- Board-ecosystem research history: docs/PROJECT_SUMMARY.md
+- Board-ecosystem research history: AGENTS.md

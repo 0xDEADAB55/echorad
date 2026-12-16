@@ -1,6 +1,6 @@
 #pragma once
 
-#include <echorad_platform.h> // millis() seam replacing <Arduino.h>
+#include <echorad_platform.h> // millis() seam for the ported controller
 #include "rad_sens.h"         // Zephyr RadSens driver (src/)
 
 namespace EchoController
@@ -54,7 +54,7 @@ namespace EchoController
     enum class Screen : uint8_t
     {
         Main,       // Default radiation screen
-        Accumulated // Accumulated dose screen (mock)
+        Accumulated // Accumulated dose screen
     };
 
     enum class UiState : uint8_t
@@ -76,8 +76,8 @@ namespace EchoController
         BeaconInterval, // Submenu: cycle beacon send interval
         BeaconUrgent,   // Submenu: toggle urgent sends
         BeaconNewId,    // Submenu: generate a new identity address
-        Wake,       // Cycle wake-up dose presets (mock)
-        Alarm,      // Cycle alarm dose presets (mock)
+        Wake,       // Cycle wake-up dose presets
+        Alarm,      // Cycle alarm dose presets
         LevelAlarm, // Cycle current-level alarm presets (µSv/h)
         AutoOff,    // Cycle auto display-off timer
         FactoryReset, // Action: wipe both persisted files, restore defaults
@@ -164,10 +164,10 @@ namespace EchoController
         // main.cpp must not deep-sleep then.
         bool isTimingCritical() const;
 
-        // --- Accumulated dose (mock seams; implement bodies later) ---
+        // --- Accumulated dose ---
         float getAccumulatedDoseSv() const;
         uint32_t getAccumulatedSinceSeconds() const;
-        void accumulateDose(float deltaHours); // Integrates observed rate × elapsed time
+        void accumulateDose(float deltaHours); // Integrates dynamic rate × elapsed time
         void resetAccumulatedDose();           // Really zeroes the accumulator
         void cycleBeaconInterval();
         void toggleBeaconUrgent();
@@ -284,7 +284,7 @@ namespace EchoController
         uint32_t lastActivityMs = 0; // For the auto display-off timer
         float doseSavedSv = 0;       // Accumulated dose at last save/load (delta base)
 
-        // Accumulated dose (mock)
+        // Accumulated dose
         float accumulatedDoseSv = 0;
         uint32_t accumulatedSinceMs = 0;
 
