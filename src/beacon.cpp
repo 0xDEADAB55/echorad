@@ -185,7 +185,7 @@ void Beacon::startBurst(uint32_t nowMs, const BeaconData &data)
     // request until the receiver schema settles.
     uint32_t dyn = toU32(data.dynamicSvH * 100.0f);
     uint32_t stat = toU32(data.staticSvH * 100.0f);
-    uint32_t dose = toU32(data.accumulatedSv * 1000000.0f); // Sv -> µSv
+    uint32_t dose = toU32(data.accumulatedSv);
     uint8_t batt;
     if (data.charging)
     {
